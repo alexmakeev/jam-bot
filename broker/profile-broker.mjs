@@ -1,0 +1,299 @@
+import {readProjectSource} from './runtime/project-values-reader.js';
+import {prepareIntegrationPr,verifyIntegrationPr,confirmIntegrationPublication} from './integration-pr.mjs';
+import {fetchValidationBase,overlayRedTests,verifyCandidateScope} from './git-scope.mjs';
+// Local dev publisher for explicitly selected repositories. The service only exchanges Git bundles.
+import {consultAll,selectedConsultants} from './consultants.mjs';
+import {consultantWorkspace} from './consultant-workspace.mjs';
+import {recoverValidation} from './validation-recovery.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
+import {calculatorRepo,queueCalculator,reconcileCalculator,sandboxRepo,queueSandbox,reconcileSandbox} from './calculator-deployment.mjs';
+import {developmentRecipe,developmentRecipePredecessor,projectRecipes,testCandidate} from './profile-recipes.mjs';
+import { brokerFiles } from './runtime/broker-approval.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdir, readFile, readdir, realpath, lstat, rename, rm, rmdir, writeFile, mkdtemp, copyFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { basename, join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+const run = promisify(execFile);
+const root = await realpath(process.argv[2]);
+const config = JSON.parse(await readFile(process.argv[3], 'utf8'));
+const projects = projectRecipes(config);
+const ownRepository = 'alexmakeev/jam-bot';
+const ownProject = projects[ownRepository];
+const transitionPath = ownProject?.ownPilotTransitionFile;
+let transition;
+if (transitionPath) {
+  if (await realpath(transitionPath) !== transitionPath) throw Error('Invalid own pilot control path');
+  const info = await lstat(transitionPath);
+  if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o022) ||
+      ![0, process.getuid?.()].includes(info.uid)) throw Error('Unsafe own pilot control file');
+  transition = JSON.parse(await readFile(transitionPath, 'utf8'));
+  const hex = /^[a-f0-9]{64}$/;
+  if (transition.version !== 1 || transition.repository !== ownRepository || transition.repoId !== 1456661011 ||
+      transition.installation !== 181780749 || transition.predecessor !== 2 ||
+      !Number.isSafeInteger(transition.successor) || transition.successor <= 2 ||
+      !Number.isSafeInteger(transition.issueId) || transition.issueId <= 0 ||
+      transition.successor !== ownProject.controlledIssue ||
+      developmentRecipe(ownProject, transition.successor, false)?.identity !== transition.recipeIdentity ||
+      !hex.test(transition.authorization) || !hex.test(transition.proof))
+    throw Error('Own pilot transition differs from the broker pin');
+}
+if (ownProject?.recipe === 'typescript-compiled' && ownProject.controlledIssue !== 2 && !transition)
+  throw Error('A successor broker requires a committed own pilot transition');
+
+const ownRequestAllowed = req => {
+  if (!transition || req.repo !== ownRepository) return true;
+  if (req.action === 'seed')
+    return req.issue === transition.successor || req.scope === 'issue:' + transition.successor;
+  if (req.action === 'project-profile') return req.issue === undefined || req.issue === transition.successor;
+  return Array.isArray(req.cards) && req.cards.length === 1 && req.cards[0].issue === transition.successor;
+};
+if (process.argv[4] === 'check-own-pilot') {
+  if (!transition) throw Error('Missing own pilot succession control');
+  console.log(JSON.stringify(transition));
+  process.exit(0);
+}
+const retired=Object.entries(config.retiredRepositories??{});
+if(retired.some(([name,id])=>!/^[\w.-]+\/[\w.-]+$/.test(name)||!Number.isSafeInteger(id)||id<1))throw Error('Invalid retired broker scope');
+const retiredRequest=req=>retired.some(([name,id])=>name.toLowerCase()===String(req.repo).toLowerCase()||req.repoId===id);
+const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const git = async (cwd,args) => (await run('git',['-c','core.hooksPath=/dev/null','-c','credential.helper=','-c','credential.helper=!gh auth git-credential',...args],
+  {cwd,timeout:60000,maxBuffer:2**20,env:{...process.env,GIT_TERMINAL_PROMPT:'0'}})).stdout.trimEnd();
+const gh = async path => JSON.parse((await run('gh',['api',path],{timeout:30000,maxBuffer:2**20})).stdout);
+const prApi=async(path,method='GET',body)=>{
+  const output=await new Promise((resolve,reject)=>{
+    const child=execFile('gh',['api',path,'--method',method,...(body?['--input','-']:[])],{timeout:30000,maxBuffer:2**20},(error,stdout)=>error?reject(error):resolve(stdout));
+    child.stdin.on('error',()=>{});
+    child.stdin.end(body?JSON.stringify(body):undefined);
+  });
+  return JSON.parse(output);
+};
+
+async function revoked(repo){
+  try{await lstat(join(root,'revoked',repo.toLowerCase()));return true;}catch(error){if(error.code==='ENOENT')return false;throw error;}
+}
+async function regular(path,limit) {
+  const st=await lstat(path);
+  if (!st.isFile() || st.nlink!==1 || st.size>limit) throw Error('Invalid broker input file');
+}
+async function authorizedFiles(req){
+  if (!Array.isArray(req.cards)||req.cards.length<1||req.cards.length>15) throw Error('Invalid work cards');
+  const allowed=new Set();
+  for(const card of req.cards){
+    if(!Number.isSafeInteger(card.issue)||card.issue<1)throw Error('Invalid issue');
+    const controlledIssue=projects[req.repo].controlledIssue;
+    if(controlledIssue!==undefined && card.issue!==controlledIssue)throw Error('Work card outside the configured own-repository pilot');
+    if(card.recipeIdentity!==undefined&&developmentRecipe(projects[req.repo],card.issue,requiresLiveAcceptance({...req,cards:[card]}))?.identity!==card.recipeIdentity)
+      throw Error('Trusted Development recipe differs from the approved specification contract');
+    const base='repos/'+req.repo;
+    const issue=await gh(base+'/issues/'+card.issue);
+    if(transition && req.repo===ownRepository && issue.id!==transition.issueId)throw Error('Own pilot issue identity changed');
+    const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'));
+    for(const path of paths)allowed.add(path);
+  }
+  return allowed;
+}
+
+function requiresLiveAcceptance(req){
+  const project=projects[req.repo];
+  return req.repo===calculatorRepo && project?.autoDeployCalculator===true &&
+    Array.isArray(req.cards) && req.cards.some(card=>card.issue===project.calculatorSpecCards?.staticSvg);
+}
+
+async function execute(dir) {
+  await regular(join(dir,'request.json'),3*1024*1024);
+  const req=JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
+  if(retiredRequest(req))throw Error('Repository is retired on this publisher');
+  if(!ownRequestAllowed(req))throw Error('Request outside the committed own pilot');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(req.repo)) throw Error('Repository outside publisher scope');
+  if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+  if(req.action==='project-profile'){
+    if (!Object.hasOwn(projects,req.repo) && config.profileReaders?.[req.repo] !== req.repoId) throw Error('Repository outside profile reader scope');
+    if(!Number.isSafeInteger(req.repoId)||req.repoId<=0)throw Error('Missing repository identity');
+    const policy=projects[req.repo]?.releaseProfile;
+    if(policy && policy.repoId!==req.repoId)throw Error('Installed project identity mismatch');
+    const source=await readProjectSource(req.repo,req.repoId,policy?.profileRef,gh);
+    if(req.issue===undefined)return source;
+    if(!Number.isSafeInteger(req.issue)||req.issue<1)throw Error('Invalid recipe subject');
+    const deployed=requiresLiveAcceptance({...req,cards:[{issue:req.issue}]});
+    const gate=developmentRecipe(projects[req.repo],req.issue,deployed);
+    const predecessor=req.includeDevelopmentPredecessor===true
+      ? developmentRecipePredecessor(projects[req.repo],req.issue,deployed)
+      : undefined;
+    return {...source,...(gate?{developmentRecipe:gate}:{}),...(predecessor?{developmentRecipePredecessor:predecessor}:{})};
+  }
+  if (!Object.hasOwn(projects,req.repo)) throw Error('Repository outside publisher scope');
+  if(req.action==='publication-status'){
+    if(!sha(req.sha))throw Error('Invalid publication revision');
+    await authorizedFiles(req);
+    await confirmIntegrationPublication(req.repo,req.sha,prApi);
+    return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
+  }
+  if(req.action==='consult'){
+    await authorizedFiles(req);
+    const providers=new Map();
+    let written=Promise.resolve();
+    const progress=event=>{
+      providers.set(event.name,event);
+      const bytes=JSON.stringify({phase:req.phase,updatedAt:event.updatedAt,providers:[...providers.values()]});
+      written=written.then(async()=>{
+        await writeFile(join(dir,'progress.tmp'),bytes,{mode:0o600,flag:'wx'});
+        await rename(join(dir,'progress.tmp'),join(dir,'progress.json'));
+      });
+      return written;
+    };
+    let workspace;
+    try{
+      if(req.workspace){await regular(join(dir,'candidate.bundle'),32*1024*1024);workspace=await consultantWorkspace(req,join(dir,'candidate.bundle'),git);}
+      return await consultAll(selectedConsultants(projects[req.repo].consultants,req.only),req.phase,req.packet,undefined,progress,workspace);
+    }finally{
+      if(workspace){
+        const logs=[];
+        for(const entry of await readdir(workspace.audit)){
+          const file=join(workspace.audit,entry,'reads.jsonl');
+          const text=await readFile(file,'utf8').catch(error=>{if(error.code==='ENOENT')return '';throw error;});
+          const identity=workspace.identities.get(entry);if(!identity)throw Error('Unregistered workspace reader');
+          logs.push(JSON.stringify({reader:entry,...identity,events:text.split('\n').filter(Boolean).slice(0,2000).map(line=>JSON.parse(line))}));
+        }
+        await writeFile(join(dir,'workspace-reads.jsonl'),logs.join('\n')+'\n',{mode:0o600});
+        await workspace.dispose();
+      }
+    }
+  }
+  const url='https://github.com/'+req.repo+'.git';
+  const temp=await mkdtemp(join(tmpdir(),'jam-broker-'));
+  try {
+    await git(temp,['init','--bare','-q']);
+    await git(temp,['remote','add','origin',url]);
+    const remote=await git(temp,['ls-remote','origin','refs/heads/dev']);
+    const dev=remote.split(/\s+/)[0] || '';
+    if(projects[req.repo].controlledIssue!==undefined && !sha(dev))throw Error('Own-repository pilot requires an existing dev ref');
+    if (req.action==='seed') {
+      const source=dev?'dev':(await gh('repos/'+req.repo)).default_branch;
+      await git(temp,['fetch','--no-tags','origin','refs/heads/'+source+':refs/heads/seed']);
+      const bundle=join(temp,'seed.bundle');
+      await git(temp,['bundle','create',bundle,'refs/heads/seed']);
+      await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
+      return {sha:await git(temp,['rev-parse','refs/heads/seed']),dev};
+    }
+    if (!['test-red','test-head','test','publish'].includes(req.action) || !sha(req.sha) || !sha(req.base) || !(req.expected===''||sha(req.expected))) throw Error('Invalid candidate');
+    const files=await authorizedFiles(req);
+    if(req.action==='publish' && dev===req.sha) {
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi});
+      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi);
+      return {sha:dev,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
+    }
+    await fetchValidationBase(args=>git(temp,args),req,dev,async()=>(await gh('repos/'+req.repo)).default_branch);
+    const bundle=join(dir,'candidate.bundle'); await regular(bundle,32*1024*1024);
+    await git(temp,['fetch','--no-tags',bundle,'refs/heads/export:refs/heads/candidate']);
+    if(await git(temp,['rev-parse','refs/heads/candidate'])!==req.sha)throw Error('Candidate object mismatch');
+    await git(temp,['merge-base','--is-ancestor',req.base,req.sha]);
+    await verifyCandidateScope(args=>git(temp,args),req,files);
+    const tree=join(temp,'code');await git(temp,['worktree','add','--detach',tree,req.action==='test-red'?req.base:req.sha]);
+    if(req.action==='test-red')await overlayRedTests(args=>git(temp,args),args=>git(tree,args),req.sha);
+    const filesForCandidate=(await git(tree,['ls-files','-z'])).split('\0').filter(Boolean);
+    const {tests,log}=await testCandidate({project:projects[req.repo],tree,files:filesForCandidate,stage:req.action,
+      sha:req.sha,base:req.base,name:'jam-check-'+basename(dir),approvedIssues:req.cards.map(card=>card.issue)});
+    if(req.action==='publish') {
+      await authorizedFiles(req);
+      await queueCalculator(projects[req.repo],req);
+      await queueSandbox(projects[req.repo],req);
+      if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi});
+      await git(temp,['push','--force-with-lease=refs/heads/dev:'+req.expected,'origin',req.sha+':refs/heads/dev']);
+      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi);
+      if(!(await git(temp,['ls-remote','origin','refs/heads/dev'])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
+    }
+    const report=log.length<=32000?log:log.slice(0,4000)+'\n[Middle omitted; full report retained by the host]\n'+log.slice(-28000);
+    return {sha:req.sha,tests,log:report,awaitDeployment:req.action==='publish' && requiresLiveAcceptance(req)};
+  } finally {await rm(temp,{recursive:true,force:true});}
+}
+async function reply(dir) {
+  let answer;
+  try{answer={ok:true,value:await execute(dir)};}catch(e){answer={ok:false,error:String(e.message).slice(-10000)};}
+  await writeFile(join(dir,'answer.tmp'),JSON.stringify(answer),{mode:0o600,flag:'wx'});
+  await rename(join(dir,'answer.tmp'),join(dir,'answer.json'));
+}
+
+// A service restart may occur after claim or after writing the result but before renaming it.
+// This path observes existing evidence without issuing another consultation or push.
+async function recoverClaim(dir,id){
+  if(await lstat(join(dir,'answer.json')).catch(()=>null))return;
+  const claimed=join(dir,'request.json');
+  try{await regular(claimed,3*1024*1024);}catch(e){if(e.code==='ENOENT')return;throw e;}
+  const req=JSON.parse(await readFile(claimed,'utf8'));
+  if(req.brokerRequestId!==id)return;
+  if(!ownRequestAllowed(req))return storeUncertain(dir);
+  const staged=join(dir,'answer.tmp');
+  const pending=await readFile(staged,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;});
+  if(pending){
+    try{const result=JSON.parse(pending);if(typeof result.ok!=='boolean')throw Error('Incomplete answer');}
+    catch{return storeUncertain(dir);}
+    await rename(staged,join(dir,'answer.json'));return;
+  }
+  if(retiredRequest(req))return storeUncertain(dir);
+  if(['test-red','test-head','test'].includes(req.action)&&Object.hasOwn(projects,req.repo)){
+    try{
+      await recoverValidation(dir,id,{
+        inspect:async name=>{
+          try{const {stdout}=await run('docker',['inspect',name],{timeout:10000,maxBuffer:65536});const [value]=JSON.parse(stdout);return {running:value.State.Running,owner:value.Config.Labels?.['jam-bot.validation']};}
+          catch(error){if(/No such (?:object|container)/i.test(String(error.stderr??'')))return null;throw error;}
+        },
+        stop:name=>run('docker',['rm','-f',name],{timeout:10000}),replay:()=>reply(dir)
+      });return;
+    }catch(error){if(/ownership|budget exhausted/.test(error.message))return storeUncertain(dir);throw error;}
+  }
+  if(req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)){
+    const current=await gh('repos/'+req.repo+'/git/ref/heads/dev');
+    if(current.object?.sha===req.sha){
+      const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base=dev&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
+      if(prs.length!==1)return storeUncertain(dir);
+      await verifyIntegrationPr(req.repo,prs[0].number,req.sha,prApi);
+      await writeFile(staged,JSON.stringify({ok:true,value:{sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)}}),{mode:0o600,flag:'wx'});
+      await rename(staged,join(dir,'answer.json'));return;
+    }
+  }
+  await storeUncertain(dir);
+}
+async function storeUncertain(dir){
+  const file=join(dir,'uncertain.tmp');
+  await writeFile(file,JSON.stringify({ok:false,uncertain:true,error:'Host restarted after claiming the request and has no confirmed result.'}),{mode:0o600});
+  await rename(file,join(dir,'answer.json'));
+}
+
+await mkdir(root,{recursive:true});
+const owner = ownProject?.recipe === 'typescript-compiled' ? join(root,'.own-pilot-owner') : undefined;
+if (owner) await mkdir(owner,{mode:0o700});
+try {
+const consultations=new Set(),running=new Set();
+do {
+  for(const id of await readdir(root)){
+    if(!/^[a-f0-9-]{36}$/.test(id))continue;
+    const dir=join(root,id);
+    if(await realpath(dir).catch(()=>null)!==dir)continue;
+    const pending=join(dir,'request.ready');
+    let consult=false;
+    try{
+      await regular(pending,3*1024*1024);
+      consult=JSON.parse(await readFile(pending,'utf8')).action==='consult';
+    }catch(error){if(error.code==='ENOENT'){
+      if(!running.has(id))await recoverClaim(dir,id).catch(error=>console.error('Cannot reconcile publisher request',id,error.code??error.name));
+      continue;
+    }throw error;}
+    if(consult && consultations.size>=4)continue;
+    try{await rename(pending,join(dir,'request.json'));}catch{continue;}
+    if(consult){
+      running.add(id);
+      const active=reply(dir).catch(()=>console.error('Could not store consultation reply')).finally(()=>{running.delete(id);consultations.delete(active);});
+      consultations.add(active);
+    }else await reply(dir);
+  }
+  if(!retiredRequest({repo:calculatorRepo})&&!await revoked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
+  if(!retiredRequest({repo:sandboxRepo})&&!await revoked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
+  if(consultations.size)await Promise.race([...consultations,delay(1000)]);
+}while(consultations.size);
+} finally {
+  if (owner) await rmdir(owner);
+}

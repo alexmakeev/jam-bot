@@ -1,0 +1,9 @@
+{
+  "public": false,
+  "request_oauth_on_install": false,
+  "default_permissions": {
+    "contents": "read",
+    "issues": "write"
+  },
+  "default_events": ["issue_comment", "issue_dependencies", "issues"]
+}

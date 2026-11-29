@@ -9,6 +9,12 @@ import {
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 
+export class FileExportValidationError extends Error {
+	constructor(message: string, readonly artifact?: string) {
+		super(message);
+	}
+}
+
 function replaceExact(source: string, changes: unknown): string {
 	if (!Array.isArray(changes) || changes.length < 1 || changes.length > 32)
 		throw Error("Expected a bounded list of exact replacements");
@@ -24,9 +30,7 @@ function replaceExact(source: string, changes: unknown): string {
 				throw Error("Invalid exact text replacement");
 			const start = source.indexOf(change.before);
 			if (start < 0 || source.indexOf(change.before, start + 1) >= 0)
-				throw Error(
-					"Replacement needs exactly one matching original text span",
-				);
+				throw new FileExportValidationError("Replacement needs exactly one matching original text span");
 			return {
 				start,
 				end: start + change.before.length,
@@ -38,7 +42,7 @@ function replaceExact(source: string, changes: unknown): string {
 		cursor = 0;
 	for (const span of spans) {
 		if (span.start < cursor)
-			throw Error("Overlapping original text replacements");
+			throw new FileExportValidationError("Overlapping original text replacements");
 		result += source.slice(cursor, span.start) + span.after;
 		cursor = span.end;
 	}
@@ -71,7 +75,14 @@ export async function planRoleFiles(
 	allowEmpty = false,
 ) {
 	const root = await realpath(checkout);
-	const edits = parseRoleFiles(output, allowEmpty);
+	const edits = parseRoleFiles(output, true);
+	for (const edit of edits) {
+		const path = (edit as {path?: unknown} | null)?.path;
+		if (typeof path !== "string" || !allowedPaths.includes(path))
+			throw Error("Unapproved or malformed file edit");
+	}
+	if (!edits.length && !allowEmpty)
+		throw new FileExportValidationError("Return a files array with at least one edit for this stage");
 	const files: {
 		path: string;
 		content: string;
@@ -79,43 +90,38 @@ export async function planRoleFiles(
 		mode: number;
 		before: string | null;
 	}[] = [];
-	for (const edit of edits) {
-		if (!edit || typeof edit !== "object")
-			throw new Error("Unapproved or malformed file edit");
-		const file = edit as {
-			path?: unknown;
-			content?: unknown;
-			replacements?: unknown;
-		};
-		if (
-			typeof file.path !== "string" ||
-			!allowedPaths.includes(file.path) ||
-			files.some((existing) => existing.path === file.path) ||
-			(typeof file.content === "string") === Array.isArray(file.replacements)
-		)
-			throw new Error("Unapproved or malformed file edit");
+	const targets = await Promise.all(edits.map(async edit => {
+		const file = edit as { path: string; content?: unknown; replacements?: unknown };
 		const parts = file.path.split("/");
-		if (
-			parts.some(
-				(part: string) =>
-					!part || part.startsWith(".") || !/^[a-zA-Z0-9_+.-]+$/.test(part),
-			)
-		)
-			throw new Error("Unsafe developer path");
+		if (parts.some(part => !part || part.startsWith(".") || !/^[a-zA-Z0-9_+.-]+$/.test(part)))
+			throw Error("Unsafe developer path");
 		const target = join(root, file.path);
 		if ((await realpath(dirname(target))) !== dirname(target))
-			throw new Error("Symlink in developer path");
-		const status = await lstat(target).catch((err: NodeJS.ErrnoException) => {
-			if (err.code === "ENOENT") return;
-			throw err;
+			throw Error("Symlink in developer path");
+		const status = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== "ENOENT") throw error;
 		});
 		if (status && (!status.isFile() || status.nlink !== 1))
-			throw new Error("Developer target is not a regular standalone file");
+			throw Error("Developer target is not a regular standalone file");
+		return { file, target, status };
+	}));
+	for (const {file, target, status} of targets) {
+		if ((typeof file.content === "string") === Array.isArray(file.replacements))
+			throw Error("Unapproved or malformed file edit");
+		if (files.some(existing => existing.path === file.path))
+			throw new FileExportValidationError("Return at most one edit per approved path: " + file.path);
 		if (file.replacements && (!status || status.size > 65536))
-			throw Error("Exact replacements require an existing bounded file");
-		const content = file.replacements
-			? replaceExact(await readFile(target, "utf8"), file.replacements)
-			: file.content;
+			throw new FileExportValidationError("Exact replacements require an existing bounded file: " + file.path);
+		let content = file.content;
+		if (file.replacements) {
+			const source = await readFile(target, "utf8");
+			try {
+				content = replaceExact(source, file.replacements);
+			} catch (error) {
+				if (!(error instanceof FileExportValidationError)) throw error;
+				throw new FileExportValidationError(file.path + ": " + error.message);
+			}
+		}
 		if (
 			typeof content !== "string" ||
 			content.includes("\0") ||

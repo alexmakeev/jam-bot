@@ -1,3 +1,4 @@
+import { nativeVerdictDigest, type NativeVerdictSubject } from "./native-verdict.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { readdir } from "node:fs/promises";
@@ -5,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { observe, roleRefused } from "./review-supervisor.js";
 import { atomicJson, readJson } from "./storage.js";
-import { runRoleStage, type RoleStage } from "./role-harness.js";
+import { runRoleStage, type RoleObservation, type RoleReceipt, type RoleStage } from "./role-harness.js";
 import { fingerprint, recordProgress } from "./work-progress.js";
 import {
 	NativeRoleDeferred,
@@ -18,8 +19,13 @@ import {
 	type RoleFailureCategory,
 } from "./role-failure.js";
 
-type Receipt = Awaited<ReturnType<typeof runRoleStage>>;
+type Receipt = RoleReceipt;
 type Nonce = ReturnType<typeof randomUUID>;
+type OriginalStructuredContext = {
+	version: 1;
+	workspaceIdentity: NonNullable<RoleStage["workspaceIdentity"]>;
+	outputPurpose: RoleStage["outputPurpose"] | null;
+};
 interface Checkpoint {
 	version?: 2;
 	session: string;
@@ -29,20 +35,30 @@ interface Checkpoint {
 	completedAt?: number;
 	attempt: number;
 	workspaceManifest?: string;
+	structuredContext?: OriginalStructuredContext;
 	receipt?: Receipt;
 	failure?: string;
 	failureCategory?: RoleFailureCategory;
 	failureDetail?: string;
+	failureCardLocal?: true;
 	nativeDeferred?: NativeWorkerIntent;
+	nativeVerdict?: NativeVerdictSubject;
 }
 
 export async function checkpointRole(
 	job: RoleStage,
 	next: string,
 	run = runRoleStage,
-	recover = observe,
+	recover: (job: RoleStage, attempt: Parameters<typeof observe>[1]) => Promise<RoleObservation> = observe,
 	emitResult = true,
 ) {
+	if (job.structured && (run === runRoleStage || recover === observe))
+		throw Error("Structured role requires its original recovery policy");
+	let structuredContext:OriginalStructuredContext|undefined;
+	if (job.structured) {
+		if (!job.workspaceIdentity) throw Error("Structured role needs its original pinned workspace identity");
+		structuredContext={version:1,workspaceIdentity:job.workspaceIdentity,outputPurpose:job.outputPurpose??null};
+	}
 	const digest = fingerprint(
 		job.workspaceManifest
 			? JSON.stringify([job.input, job.workspaceManifest])
@@ -68,13 +84,22 @@ export async function checkpointRole(
 				throw new RoleStageFailure(job.role, category, detail);
 		}
 		if (name === id + ".json" || previous.failure) continue;
+		if (job.redRetry && (!previous.receipt || previous.nativeDeferred))
+			throw Error("Assisted RED recovery cannot reconcile another unfinished checkpoint");
 		let priorReceipt = previous.receipt;
 		if (!priorReceipt || previous.nativeDeferred) {
+			if (job.structured && !previous.structuredContext)
+				throw Error("Unfinished structured checkpoint lacks its original context");
 			const original = {
 				...job,
 				input: previous.input,
 				session: previous.session,
 				workspaceManifest: previous.workspaceManifest,
+				nativeVerdict: previous.nativeVerdict,
+				...(previous.structuredContext ? {
+					workspaceIdentity:previous.structuredContext.workspaceIdentity,
+					outputPurpose:previous.structuredContext.outputPurpose??undefined,
+				}:{}),
 			};
 			let observed: Awaited<ReturnType<typeof recover>>;
 			try {
@@ -85,6 +110,7 @@ export async function checkpointRole(
 					previous.failure = failure.message;
 					previous.failureCategory = failure.category;
 					previous.failureDetail = failure.localDetail;
+					if (failure.cardLocal) previous.failureCardLocal = true;
 					await atomicJson(previousPath, previous);
 				}
 				throw failure;
@@ -97,6 +123,7 @@ export async function checkpointRole(
 				previous.failure = failure.message;
 				previous.failureCategory = failure.category;
 				previous.failureDetail = failure.localDetail;
+				if (failure.cardLocal) previous.failureCardLocal = true;
 				await atomicJson(previousPath, previous);
 				throw failure;
 			}
@@ -115,11 +142,12 @@ export async function checkpointRole(
 					"A different unfinished role input requires reconciliation before another dispatch",
 				);
 		}
-		const priorBlocker = reportedRuntimeBlocker(job.role, priorReceipt.output);
+		const priorBlocker = reportedRuntimeBlocker(job.role, priorReceipt.output, priorReceipt.outcome);
 		if (priorBlocker) {
 			previous.failure = priorBlocker.message;
 			previous.failureCategory = priorBlocker.category;
 			previous.failureDetail = priorBlocker.localDetail;
+			if (priorBlocker.cardLocal) previous.failureCardLocal = true;
 			await atomicJson(previousPath, previous);
 			throw priorBlocker;
 		}
@@ -142,15 +170,22 @@ export async function checkpointRole(
 			if (err.code !== "ENOENT") throw err;
 		},
 	);
-	if (saved && (saved.session !== job.session || saved.input !== job.input))
+	if (saved && (saved.session !== job.session || saved.input !== job.input ||
+		(job.redRetry && saved.challenge !== job.redRetry.challenge)))
 		throw Error("Role checkpoint differs from active assignment");
+	if (saved && !isDeepStrictEqual(saved.nativeVerdict, job.nativeVerdict))
+		throw Error("Role checkpoint differs from its original native verdict subject");
+	if (saved && !isDeepStrictEqual(saved.structuredContext,structuredContext))
+		throw Error("Structured checkpoint differs from its original pinned workspace identity or purpose");
 	const checkpoint: Checkpoint = saved ?? {
 		version: 2,
 		session: job.session,
 		input: job.input,
-		challenge: randomUUID(),
+		challenge: job.redRetry?.challenge ?? randomUUID(),
 		startedAt: Date.now(),
 		attempt: 1,
+		...(job.nativeVerdict ? { nativeVerdict: job.nativeVerdict } : {}),
+		...(structuredContext?{structuredContext}:{}),
 		...(job.workspaceManifest
 			? { workspaceManifest: job.workspaceManifest }
 			: {}),
@@ -164,11 +199,17 @@ export async function checkpointRole(
 			job.role,
 			checkpoint.failureCategory ?? failure.category,
 			failure.localDetail,
+			checkpoint.failureCardLocal === true,
 		);
 	}
 	if (!saved) await atomicJson(path, checkpoint);
 	const version = digest.slice(0, 12);
 	let receipt = checkpoint.receipt;
+	if (receipt && (job.structured || job.nativeVerdict)) {
+		const verified = await recover(job, checkpoint);
+		if (verified.refused || !isDeepStrictEqual(verified.receipt, receipt))
+			throw Error("Structured checkpoint differs from its original verified receipt");
+	}
 	const recordedDeferredReceipt = checkpoint.nativeDeferred
 		? checkpoint.receipt
 		: undefined;
@@ -192,6 +233,7 @@ export async function checkpointRole(
 				checkpoint.failure = failure.message;
 				checkpoint.failureCategory = failure.category;
 				checkpoint.failureDetail = failure.localDetail;
+				if (failure.cardLocal) checkpoint.failureCardLocal = true;
 				await atomicJson(path, checkpoint);
 				throw failure;
 			}
@@ -208,6 +250,12 @@ export async function checkpointRole(
 			}
 			if (checkpoint.nativeDeferred)
 				throw new NativeRoleDeferred(checkpoint.nativeDeferred);
+			if (job.structured || job.nativeVerdict) {
+				if (!observed.unstarted)
+					throw roleStageFailure(job.role, "Original structured role requires reconciliation before any new dispatch");
+				reconcile = false;
+				continue;
+			}
 			if (observed.live) {
 				const minutes = Number(
 					process.env.JAM_NATIVE_STAGE_TIMEOUT_MINUTES ?? 15,
@@ -289,27 +337,40 @@ export async function checkpointRole(
 			checkpoint.failure = failure.message;
 			checkpoint.failureCategory = failure.category;
 			checkpoint.failureDetail = failure.localDetail;
+			if (failure.cardLocal) checkpoint.failureCardLocal = true;
 			await atomicJson(path, checkpoint);
 			throw failure;
 		}
 	}
 	try {
 		if (checkpoint.version === 2) checkpoint.completedAt ??= Date.now();
-		if (await roleRefused(job, checkpoint))
+		if (job.nativeVerdict) {
+			const observed = await recover(job, checkpoint);
+			if (observed.refused)
+				throw roleStageFailure(job.role, "The original native invocation refused");
+			if (!receipt.nativeProof || !isDeepStrictEqual(observed.receipt, receipt) ||
+				receipt.nativeProof.attempt !== checkpoint.challenge ||
+				nativeVerdictDigest(receipt.nativeProof.subject) !== nativeVerdictDigest(job.nativeVerdict))
+				throw Error("Native diagnosis lacks the original durable result");
+		}
+		if (!job.structured && !job.nativeVerdict && await roleRefused(job, checkpoint))
 			throw roleStageFailure(
 				job.role,
 				"The original native invocation refused; fallback receipts cannot authorize continuation",
 			);
-		const blocker = reportedRuntimeBlocker(job.role, receipt.output);
+		const blocker = reportedRuntimeBlocker(job.role, receipt.output, receipt.outcome);
 		if (blocker) throw blocker;
 	} catch (error) {
 		const failure = roleStageFailure(job.role, error);
 		checkpoint.failure = failure.message;
 		checkpoint.failureCategory = failure.category;
 		checkpoint.failureDetail = failure.localDetail;
+		if (failure.cardLocal) checkpoint.failureCardLocal = true;
 		await atomicJson(path, checkpoint);
 		throw failure;
 	}
+	if (job.structured && receipt.backend !== "structured-stdio")
+		throw Error("Original structured role differs from the saved receipt backend");
 	if (!checkpoint.receipt) await atomicJson(path, { ...checkpoint, receipt });
 	const identity =
 		(checkpoint.version === 2 ? id + "-" + checkpoint.challenge : id) +

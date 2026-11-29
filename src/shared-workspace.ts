@@ -1,5 +1,7 @@
+import type { NativeReportOwner } from "./native-artifact-report.js";
 import { DatabaseSync } from "node:sqlite";
-import { mailboxReceipt, nativeWorkspaceTurn } from "./native-teammate.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { mailboxReceipt, nativeReceivedWorkspace, nativeWorkspaceStatus } from "./native-teammate.js";
 import { workspaceDigest, type WorkspaceBinding } from "./workspace-binding.js";
 
 interface Scope {
@@ -12,6 +14,8 @@ interface Scope {
 	transcript: string;
 	promptDigest: string;
 	requestDigest: string;
+	attemptCwd?: string;
+	report?: { journal: string; owner: NativeReportOwner };
 }
 interface HookCall {
 	session_id?: string;
@@ -22,7 +26,7 @@ interface HookCall {
 	tool_input?: unknown;
 }
 const callId = /^toolu_[\w-]{1,120}$/;
-const tool = /^mcp__jam_workspace__(workspace_(?:read|search|list))$/;
+const tool = /^mcp__jam_workspace__(workspace_(?:read|search|list|submit))$/;
 const normalize = (value: unknown): unknown =>
 	Array.isArray(value)
 		? value.map(normalize)
@@ -153,26 +157,32 @@ export class SharedWorkspace {
 				"SELECT scope FROM workspace_dispatches WHERE session=? AND handle=? AND open=1",
 			)
 			.get(session, actor);
-		if (typeof row?.scope !== "string") return false;
-		const scope = JSON.parse(row.scope) as Scope;
-		if (
-			!(await nativeWorkspaceTurn(
-				scope.transcript,
-				scope.session,
-				prompt,
-				scope.member,
-				scope.promptDigest,
-				scope.requestDigest,
-			))
-		)
-			return false;
+		const encoded = row?.scope;
+		if (typeof encoded !== "string") return false;
+		const scope = JSON.parse(encoded) as Scope;
+		if (matched[1] === "workspace_submit" && !scope.report) return false;
+		const open = () => Boolean(this.db.prepare(
+			"SELECT 1 FROM workspace_dispatches WHERE id=? AND open=1 AND scope=?",
+		).get(scope.id,encoded));
+		const observation = () => nativeWorkspaceStatus(scope.transcript,scope.session,
+			scope.attemptCwd ? undefined : prompt,scope.member,scope.promptDigest,scope.requestDigest);
+		if (scope.attemptCwd) {
+			const actual = (input.tool_input as {attempt?: unknown} | undefined)?.attempt;
+			if (actual !== scope.id) return false;
+			const deadline = performance.now() + 750;
+			for (;;) {
+				if (!open()) return false;
+				const inbound = await nativeReceivedWorkspace(scope.transcript,session,scope.handle,scope.attemptCwd,scope.requestDigest);
+				if (inbound === "denied") return false;
+				const outbound = await observation();
+				if (outbound === "denied") return false;
+				if (inbound === "verified" && outbound === "verified") break;
+				if (performance.now() >= deadline) return false;
+				await delay(50);
+			}
+		} else if (await observation() !== "verified") return false;
 		return this.write(() => {
-			if (
-				!this.db
-					.prepare("SELECT 1 FROM workspace_dispatches WHERE id=? AND open=1")
-					.get(scope.id)
-			)
-				return false;
+			if (!open()) return false;
 			return (
 				this.db
 					.prepare(
@@ -212,6 +222,7 @@ export class SharedWorkspace {
 				manifest: scope.manifest,
 				digest: scope.digest,
 				binding,
+				report: scope.report,
 				finish: () => {
 					this.db
 						.prepare(

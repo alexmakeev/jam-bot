@@ -27,6 +27,8 @@ export interface Intake {
 	authorLogin?: string;
 	kind?: "assignment" | "development" | "consultation";
 	approvalSource?: "opened" | "typed";
+	nativeVerdicts?: true;
+	structuredLane?: true;
 	actorId?: number;
 	actorLogin?: string;
 }
@@ -40,7 +42,7 @@ export interface Lead {
 	established: boolean;
 }
 
-function intake(row: Record<string, SQLOutputValue>): Intake {
+export function decodeIntake(row: Record<string, SQLOutputValue>): Intake {
 	return {
 		delivery: String(row.delivery),
 		issue: Number(row.issue),
@@ -64,6 +66,8 @@ function intake(row: Record<string, SQLOutputValue>): Intake {
 					authorId: Number(row.authorId),
 					authorLogin: String(row.authorLogin),
 				}),
+		...(row.nativeVerdicts === 1 ? { nativeVerdicts: true as const } : {}),
+		...(row.structuredLane === 1 ? { structuredLane: true as const } : {}),
 		...(row.kind == null ? {} : { kind: row.kind as Intake["kind"] }),
 		...(row.actorId == null
 			? {}
@@ -123,6 +127,12 @@ export class Journal {
 					"UPDATE intake SET workerState='abandoned', workerReason='Native Task approval required' WHERE action='locked' AND workerState='pending'",
 				);
 			}
+			if (!this.db.prepare("SELECT 1 FROM pragma_table_info('intake') WHERE name='localHold'").get())
+				this.db.exec("ALTER TABLE intake ADD COLUMN localHold INTEGER NOT NULL DEFAULT 0");
+			if (!this.db.prepare("SELECT 1 FROM pragma_table_info('intake') WHERE name='structuredLane'").get())
+				this.db.exec("ALTER TABLE intake ADD COLUMN structuredLane INTEGER NOT NULL DEFAULT 0");
+			if (!this.db.prepare("SELECT 1 FROM pragma_table_info('intake') WHERE name='nativeVerdicts'").get())
+				this.db.exec("ALTER TABLE intake ADD COLUMN nativeVerdicts INTEGER NOT NULL DEFAULT 0");
 			if (!columns.some((col) => col.name === "seedRetryAt"))
 				this.db.exec(
 					"ALTER TABLE intake ADD COLUMN seedRetryAt INTEGER NOT NULL DEFAULT 0",
@@ -204,8 +214,8 @@ export class Journal {
 
 	enqueue(event: Intake, state: "admitting" | "queued" = "queued") {
 		this.db
-			.prepare(`INSERT INTO intake(delivery,issue,action,title,body,actorId,actorLogin,typeId,approvalSource,authorId,authorLogin,kind,state)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+			.prepare(`INSERT INTO intake(delivery,issue,action,title,body,actorId,actorLogin,typeId,approvalSource,authorId,authorLogin,kind,state,nativeVerdicts,structuredLane)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
 			.run(
 				event.delivery,
 				event.issue,
@@ -220,6 +230,8 @@ export class Journal {
 				event.authorLogin ?? null,
 				event.kind ?? null,
 				state,
+				Number(Boolean(event.nativeVerdicts)),
+				Number(Boolean(event.structuredLane)),
 			);
 	}
 
@@ -236,10 +248,11 @@ export class Journal {
 				row.typeId !== event.typeId ||
 				row.title !== event.title ||
 				row.body !== event.body ||
+				(row.structuredLane===1) !== Boolean(event.structuredLane) ||
 				(row.kind ?? undefined) !== event.kind
 			)
 				return;
-			return { event: intake(row), state: String(row.state) };
+			return { event: decodeIntake(row), state: String(row.state) };
 		});
 	}
 
@@ -247,8 +260,13 @@ export class Journal {
 		return this.db
 			.prepare("SELECT * FROM intake WHERE state='admitting' ORDER BY rowid")
 			.all()
-			.map(intake);
+			.map(decodeIntake);
 	}
+
+  approvedCard(issue: number): Intake | undefined {
+    const row = this.db.prepare("SELECT * FROM intake WHERE issue=? AND action='task' AND lockVerified=1").get(issue);
+    if (row) return decodeIntake(row);
+  }
 
 	finishAdmission(delivery: string, rejection?: string) {
 		this.db
@@ -263,18 +281,20 @@ export class Journal {
 			);
 	}
 
-	next(): Intake | undefined {
+	next(structured = false): Intake | undefined {
 		return this.transaction(() => {
 			const row = this.db
 				.prepare(`SELECT * FROM intake WHERE state='queued' AND seedRetryAt<=unixepoch()
-        AND NOT EXISTS(SELECT 1 FROM intake WHERE state IN ('review','running') OR workerState IN ('running','review','waiting-native'))
+        AND NOT EXISTS(SELECT 1 FROM intake WHERE state IN ('review','running') OR workerState='waiting-native'
+          OR (workerState='running' AND (?=0 OR structuredLane=0))
+          OR (workerState='review' AND (?=0 OR localHold=0)))
         ORDER BY rowid LIMIT 1`)
-				.get();
+				.get(Number(structured),Number(structured));
 			if (!row) return;
 			this.db
 				.prepare("UPDATE intake SET state='running' WHERE delivery=?")
 				.run(row.delivery!);
-			return intake(row);
+			return decodeIntake(row);
 		});
 	}
 
@@ -343,14 +363,15 @@ export class Journal {
 		});
 	}
 
-	resumeAdvice(delivery: string, canShareNative = false) {
+	resumeAdvice(delivery: string, canShareNative = false, scopeLocalHolds = false) {
 		return this.transaction(() => {
 			const row = this.db
 				.prepare(`SELECT i.* FROM intake i JOIN worker_advice_waits w ON w.delivery=i.delivery
         WHERE i.delivery=? AND i.workerState='waiting-advice' AND w.resumed=0
-        AND NOT EXISTS(SELECT 1 FROM intake WHERE workerState IN ('running','review') OR state IN ('running','review'))
+        AND NOT EXISTS(SELECT 1 FROM intake WHERE workerState='running' OR state IN ('running','review')
+          OR (workerState='review' AND (localHold=0 OR ?=0 OR i.nativeVerdicts=0)))
         AND (? OR NOT EXISTS(SELECT 1 FROM intake WHERE workerState='waiting-native'))`)
-				.get(delivery, Number(canShareNative));
+				.get(delivery, Number(scopeLocalHolds), Number(canShareNative));
 			if (!row) return;
 			this.db
 				.prepare(
@@ -360,7 +381,7 @@ export class Journal {
 			this.db
 				.prepare("UPDATE worker_advice_waits SET resumed=1 WHERE delivery=?")
 				.run(delivery);
-			return intake(row);
+			return decodeIntake(row);
 		});
 	}
 
@@ -414,41 +435,65 @@ export class Journal {
 		return this.transaction(() => {
 			const rows = this.db
 				.prepare(`SELECT * FROM intake WHERE action='task' AND workerState='pending' AND seedRetryAt<=unixepoch()
-        AND NOT EXISTS(SELECT 1 FROM intake WHERE workerState IN ('running','review') OR state IN ('running','review'))
+        AND NOT EXISTS(SELECT 1 FROM intake AS current WHERE current.workerState='running' OR current.state IN ('running','review') OR
+          (current.workerState='review' AND (current.localHold=0 OR intake.nativeVerdicts=0)))
         AND (SELECT COUNT(*) FROM intake WHERE workerState IN ('waiting-advice','waiting-native'))<2
         AND (? OR NOT EXISTS(SELECT 1 FROM intake WHERE workerState='waiting-native'))
         ORDER BY integrationParked DESC,rowid`)
 				.all(Number(Boolean(sharesNative)));
 			const row = rows.find((item) => {
-				const task = intake(item);
+				const task = decodeIntake(item);
 				return canStart(task) && (!sharesNative || sharesNative(task));
 			});
 			if (!row) return;
 			this.db
 				.prepare(`UPDATE intake SET workerState='running',workerReason=NULL,integrationParked=0,
         specCheckpoint=COALESCE(specCheckpoint,?) WHERE delivery=?`)
-				.run(checkpointable(intake(row)) ? "starting" : null, row.delivery!);
-			return intake(row);
+				.run(checkpointable(decodeIntake(row)) ? "starting" : null, row.delivery!);
+			return decodeIntake(row);
 		});
 	}
 
 	pendingWorkers(sharesNative?: (task: Intake) => boolean) {
 		return this.db
 			.prepare(`SELECT * FROM intake WHERE action='task' AND workerState='pending' AND seedRetryAt<=unixepoch()
-      AND NOT EXISTS(SELECT 1 FROM intake WHERE workerState IN ('running','review') OR state IN ('running','review'))
+      AND NOT EXISTS(SELECT 1 FROM intake AS current WHERE current.workerState='running' OR current.state IN ('running','review') OR
+        (current.workerState='review' AND (current.localHold=0 OR intake.nativeVerdicts=0)))
       AND (SELECT COUNT(*) FROM intake WHERE workerState IN ('waiting-advice','waiting-native'))<2
       AND (? OR NOT EXISTS(SELECT 1 FROM intake WHERE workerState='waiting-native'))
       ORDER BY integrationParked DESC,rowid`)
 			.all(Number(Boolean(sharesNative)))
-			.map(intake)
+			.map(decodeIntake)
 			.filter((task) => !sharesNative || sharesNative(task));
+	}
+
+	pendingStructuredWorkers(owners: readonly string[]) {
+		if (owners.length >= 2 || new Set(owners).size !== owners.length) return [];
+		const running = this.db.prepare("SELECT delivery,structuredLane FROM intake WHERE workerState='running' ORDER BY delivery").all();
+		if (running.some(row=>row.structuredLane!==1) ||
+			JSON.stringify(running.map(row=>row.delivery)) !== JSON.stringify([...owners].sort())) return [];
+		return this.db.prepare(`SELECT * FROM intake WHERE action='task' AND structuredLane=1 AND workerState='pending'
+			AND seedRetryAt<=unixepoch() AND NOT EXISTS(SELECT 1 FROM intake WHERE state IN ('running','review')
+				OR workerState IN ('waiting-advice','waiting-native') OR (workerState='review' AND localHold=0))
+			ORDER BY integrationParked DESC,rowid`).all().map(decodeIntake);
+	}
+
+	nextStructuredWorker(delivery: string, owners: readonly string[], canStart: (task: Intake)=>boolean) {
+		return this.transaction(() => {
+			const task = this.pendingStructuredWorkers(owners).find(row=>row.delivery===delivery && canStart(row));
+			if (!task) return;
+			const updated = this.db.prepare(`UPDATE intake SET workerState='running',workerReason=NULL,integrationParked=0,
+				specCheckpoint=COALESCE(specCheckpoint,'starting') WHERE delivery=? AND workerState='pending' AND structuredLane=1`).run(delivery);
+			if (updated.changes!==1) throw Error("Structured worker did not retain original ownership");
+			return task;
+		});
 	}
 
 	workerTask(delivery: string) {
 		const row = this.db
 			.prepare("SELECT * FROM intake WHERE delivery=? AND action='task'")
 			.get(delivery);
-		return row ? intake(row) : undefined;
+		return row ? decodeIntake(row) : undefined;
 	}
 
 	workerCandidates() {
@@ -457,7 +502,7 @@ export class Journal {
 				"SELECT * FROM intake WHERE action='task' AND workerState='pending' AND seedRetryAt<=unixepoch() ORDER BY rowid",
 			)
 			.all()
-			.map(intake);
+			.map(decodeIntake);
 	}
 
 	dependencyEpoch() {
@@ -556,14 +601,15 @@ export class Journal {
 		});
 	}
 
-	finishWorker(delivery: string, error?: string) {
+	finishWorker(delivery: string, error?: string, cardLocal = false) {
 		const result = this.db
 			.prepare(
-				"UPDATE intake SET workerState=?, workerReason=? WHERE delivery=? AND workerState='running'",
+				"UPDATE intake SET workerState=?, workerReason=?,localHold=? WHERE delivery=? AND workerState='running'",
 			)
 			.run(
 				error === undefined ? "complete" : "review",
 				error ?? null,
+				Number(error !== undefined && cardLocal),
 				delivery,
 			);
 		if (result.changes !== 1)
@@ -641,6 +687,32 @@ export class Journal {
 					"INSERT INTO resolutions(delivery,operator,decision,session_state) VALUES(?,?,?,?)",
 				)
 				.run(delivery, operator, decision, session);
+		});
+	}
+
+	claimDevelopmentRecovery(
+		issue: number,
+		delivery: string,
+		checkpoint: string,
+		evidence: string,
+		digest: string,
+		comment: number,
+		actor: number,
+		login: string,
+	) {
+		this.transaction(() => {
+			const claimed = this.db
+				.prepare(`UPDATE intake SET workerState='pending'
+				WHERE issue=? AND delivery=? AND action='task' AND state='received'
+				AND workerState='waiting-decision' AND specCheckpoint=?
+				AND NOT EXISTS(SELECT 1 FROM development_recovery WHERE issue=?)
+				AND EXISTS(SELECT 1 FROM material_decisions WHERE issue=? AND digest=? AND wake=0 AND checked=0)
+				AND NOT EXISTS(SELECT 1 FROM material_decision_current WHERE issue=?)`)
+				.run(issue, delivery, checkpoint, issue, issue, evidence, issue);
+			if (claimed.changes === 1)
+				this.db
+					.prepare("INSERT INTO development_recovery VALUES(?,?,?,?,?,?)")
+					.run(issue, delivery, digest, comment, actor, login);
 		});
 	}
 

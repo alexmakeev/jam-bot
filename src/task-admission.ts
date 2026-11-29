@@ -1,4 +1,5 @@
 import { ownPilotIssue } from "./own-pilot.js";
+import { LeoInbox } from "./leo-routing.js";
 import type { Intake } from "./intake-journal.js";
 import {
 	approvalFromEvent,
@@ -16,7 +17,15 @@ export class TaskAdmission {
 		const pilot = ownPilotIssue(route);
 		if (pilot !== undefined && event.issue !== pilot)
 			return Promise.resolve(409);
-		const saved = route.journal.beginAdmission(event);
+		const issueId = route.devLeo && new LeoInbox(route.journal.db).signedTaskIssueId(event.delivery);
+    if (route.devLeo && (issueId !== route.devLeo.issueId || event.issue !== route.devLeo.issue))
+      return Promise.resolve(409);
+    const saved = route.journal.beginAdmission(
+      route.structuredSandbox ? { ...event, nativeVerdicts: true, structuredLane: true } :
+      process.env.JAM_NATIVE_VERDICT_REPOSITORY === route.topic.repository && !route.devLeo
+        ? { ...event, nativeVerdicts: true }
+        : event,
+    );
 		if (!saved || saved.state === "rejected") return Promise.resolve(409);
 		if (saved.state !== "admitting") return Promise.resolve(202);
 		const key = route.topic.repoId + ":" + saved.event.delivery;
@@ -34,7 +43,7 @@ export class TaskAdmission {
 			await this.protect(
 				route.topic,
 				event.issue,
-				approvalFromEvent(event),
+				{ ...approvalFromEvent(event), ...(route.devLeo ? { issueId: route.devLeo.issueId } : {}) },
 				true,
 			);
 			route.journal.finishAdmission(event.delivery);

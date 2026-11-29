@@ -1,4 +1,4 @@
-import { atomicJson, readJson } from "./storage.js";
+import { atomicJson, claimJson, readJson } from "./storage.js";
 import type { TaskApproval } from "./task-approval.js";
 import { execFile } from "node:child_process";
 import {
@@ -74,6 +74,7 @@ interface Request {
 	workspace?: { index: string; documents: Record<string, string> };
 	repoId?: number;
 	issue?: number;
+	includeDevelopmentPredecessor?: true;
 	scope?: string;
 	action:
 		| "project-profile"
@@ -195,6 +196,7 @@ export interface BrokerResult {
 	markdown?: string;
 	owner?: string;
 	developmentRecipe?: unknown;
+	developmentRecipePredecessor?: unknown;
 	advice?: Advice[];
 	inspection?: WorkspaceInspection;
 	dev?: string;
@@ -205,8 +207,10 @@ export interface BrokerResult {
 }
 export class PublisherSeedUnavailable extends Error {}
 export class ProfileLookupUnavailable extends Error {}
+export class ConsultationDeadline extends Error {}
 
 interface Reply {
+	consultationExpired?: true;
 	uncertain?: boolean;
 	ok: boolean;
 	error?: string;
@@ -270,6 +274,19 @@ async function promote(source: string, destination: string) {
 	}
 }
 
+export const brokerReplyFingerprint = (reply: unknown) =>
+	createHash("sha256").update(JSON.stringify(reply, canonical)).digest("hex");
+
+export class CombinedValidationFailure extends Error {
+	constructor(
+		message: string,
+		readonly request: string,
+		readonly reply: string,
+	) {
+		super(message);
+	}
+}
+
 export async function exchange(
 	repository: string,
 	request: Request,
@@ -301,7 +318,16 @@ export async function exchange(
 		stage = join(root, ".prepared-" + id);
 	const ledger = join(dirname(repository), "broker-requests", digest);
 	const receipt = join(ledger, "reply.json"),
-		intent = join(ledger, "submitted.json");
+		intent = join(ledger, "submitted.json"),
+		deadlineRecord = join(ledger, "deadline.json");
+	const deadlineDisposition = async (until: number, timedOut: boolean) => {
+		const claim = { id, digest, until, timedOut };
+		if (await claimJson(deadlineRecord, claim)) return timedOut;
+		const saved = await readJson<typeof claim>(deadlineRecord);
+		if (saved.id !== id || saved.digest !== digest || saved.until !== until)
+			throw Error("Consultation deadline differs from the original request");
+		return saved.timedOut !== false;
+	};
 	if (
 		onSubmitted &&
 		(request.action !== "consult" ||
@@ -316,14 +342,14 @@ export async function exchange(
 		const saved = await readJson<ConsultationSubmission>(intent);
 		if (saved.id !== id || saved.digest !== digest)
 			throw Error("Saved consultation differs from the exact request");
-		return {
-			id,
-			digest,
-			submittedAt:
-				saved.submittedAt ?? Math.trunc((await stat(intent)).mtimeMs),
-		};
+		const submittedAt = saved.submittedAt ?? Math.trunc((await stat(intent)).mtimeMs);
+		if (!Number.isSafeInteger(submittedAt) || submittedAt <= 0)
+			throw Error("Invalid original consultation time");
+		return { id, digest, submittedAt };
 	};
 	const value = (reply: Reply) => {
+		if (reply.consultationExpired)
+			throw new ConsultationDeadline("Original consultation deadline elapsed; late advice retained");
 		if (
 			!reply.ok &&
 			request.action === "seed" &&
@@ -332,6 +358,9 @@ export async function exchange(
 			throw new PublisherSeedUnavailable(
 				"Publisher is not configured for this repository",
 			);
+		if (request.action === "test" && !reply.ok && reply.error?.startsWith("Validation failed for "))
+			throw new CombinedValidationFailure("Profile broker: " + reply.error, digest,
+				brokerReplyFingerprint(reply));
 		if (!reply.ok) throw Error("Profile broker: " + reply.error);
 		if (!reply.value) throw Error("Missing profile broker reply");
 		if (request.action === "consult" && request.workspace)
@@ -393,7 +422,7 @@ export async function exchange(
 			}
 		}
 		if (durable && !(await present(intent)))
-			await atomicJson(intent, {
+			await claimJson(intent, {
 				id,
 				digest,
 				action: request.action,
@@ -405,8 +434,10 @@ export async function exchange(
 			if (!missing(e) || !(await present(dir))) throw e;
 		}
 	}
-	const observed = onSubmitted ? await submission() : undefined;
-	if (observed) onSubmitted!(observed, await present(join(dir, "answer.json")));
+	const consult = request.action === "consult";
+	const observed = consult ? await submission() : undefined;
+	const answer = join(dir, "answer.json");
+	if (observed) onSubmitted?.(observed, await present(answer));
 	let received = false,
 		retrySeed = false;
 	try {
@@ -417,20 +448,28 @@ export async function exchange(
 		const until =
 			started + (request.action === "consult" ? 35 * 60_000 : 240_000);
 		let malformedReads = 0;
-		while (Date.now() < until) {
+		while (consult || Date.now() < until) {
 			signal.throwIfAborted();
-			const reply = await readFile(join(dir, "answer.json"), "utf8").catch(
+			const reply = await readFile(answer, "utf8").catch(
 				(e: NodeJS.ErrnoException) => {
 					if (e.code !== "ENOENT") throw e;
 					return "";
 				},
 			);
+			if (consult && !reply && Date.now() >= until) {
+				const done = await cached();
+				if (done) return value(done);
+				if (await deadlineDisposition(until, true))
+					throw new ConsultationDeadline("Original consultation deadline elapsed; reconcile original request");
+				await delay(100, undefined, { signal });
+				continue;
+			}
 			const slow =
 				Boolean(onSlow) &&
 				!observedSlow &&
 				Date.now() - started >= 90000 &&
 				Date.now() - lastCheck >= 10000;
-			if (onProgress || slow) {
+			if (!reply && (onProgress || slow)) {
 				const current = await readJson<ConsultationProgress>(
 					join(dir, "progress.json"),
 				).catch((e) => {
@@ -474,6 +513,11 @@ export async function exchange(
 				await delay(500, undefined, { signal });
 				continue;
 			}
+			const answerTime = consult ? await stat(answer).catch(async (error) => {
+				if (missing(error) && await cached()) return undefined;
+				throw error;
+			}) : undefined;
+			if (consult && !answerTime) return value((await cached())!);
 			if (result.uncertain)
 				throw Error(
 					"Profile broker request " +
@@ -568,11 +612,17 @@ export async function exchange(
 						result.value.sha,
 					);
 			}
+			if (answerTime && await deadlineDisposition(until, answerTime.mtimeMs >= until))
+				result.consultationExpired = true;
 			retrySeed =
 				request.action === "seed" &&
 				!result.ok &&
 				result.error === "Repository outside publisher scope";
-			if (durable && !retrySeed) await atomicJson(receipt, result);
+			if (durable && !retrySeed && !(await claimJson(receipt, result))) {
+				const saved = await cached();
+				if (!saved || brokerReplyFingerprint(saved) !== brokerReplyFingerprint(result))
+					throw Error("Profile broker reply differs from the original receipt");
+			}
 			received = true;
 			return value(result);
 		}

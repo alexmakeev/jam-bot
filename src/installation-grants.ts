@@ -46,6 +46,7 @@ export class InstallationGrants {
 		private readonly connect: ReturnType<typeof projectConnector>,
 		private readonly env: NodeJS.ProcessEnv = process.env,
 		private readonly discover = availableProjects,
+		private readonly retired: ReadonlySet<number> = new Set(),
 	) {
 		for (const { topic } of routes.values())
 			this.owners.set(
@@ -127,7 +128,7 @@ export class InstallationGrants {
 			const put = this.db.prepare(
 				"INSERT OR IGNORE INTO installation_grants(delivery,installation,account,login,repo,name) VALUES(?,?,?,?,?,?)",
 			);
-			for (const repo of repos ?? [])
+			for (const repo of (repos ?? []).filter((repo) => !this.retired.has(repo.id)))
 				put.run(
 					String(delivery),
 					installation,
@@ -167,6 +168,10 @@ export class InstallationGrants {
 		if (!job) return false;
 		const key = [job.delivery, job.repo] as const;
 		try {
+			if (this.retired.has(job.repo)) {
+				this.db.prepare("UPDATE installation_grants SET state='done' WHERE delivery=? AND repo=?").run(...key);
+				return true;
+			}
 			if (!this.bound(job.installation, job.account, job.login))
 				throw new ManagementError(
 					409,
@@ -181,6 +186,7 @@ export class InstallationGrants {
 				this.db.exec("BEGIN IMMEDIATE");
 				try {
 					for (const r of rows) {
+						if (this.retired.has(r.repoId)) continue;
 						const full = repositoryName.parse(
 							new URL(r.sourceUri).pathname.slice(1),
 						);

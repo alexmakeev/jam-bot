@@ -4,6 +4,7 @@ import {promisify} from 'node:util';
 import {mkdir,chmod,readFile,writeFile} from 'node:fs/promises';
 import {join,basename} from 'node:path';
 import {workspaceBrief} from './consultant-workspace.mjs';
+import {linuxAdviserRuntime} from './linux-adviser-runtime.mjs';
 
 const exec=promisify(execFile);
 const namePattern=/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,59}$/;
@@ -41,9 +42,12 @@ export function selectedConsultants(entries,only){
 
 async function consultCodex({profile,packet,signal,phase,onOutput,onModel,workspace}) {
   const name='jam-advice-'+randomUUID();
-  const args=['run','--rm','-i','--pull=never','--entrypoint','/bin/codex','--name',name,'--read-only','--cap-drop','ALL','--security-opt','no-new-privileges',
+  const runtime=linuxAdviserRuntime(profile);
+  const args=['run','--rm','-i','--pull=never','--entrypoint',runtime?'/usr/bin/flock':'/bin/codex','--name',name,'--read-only','--cap-drop','ALL','--security-opt','no-new-privileges',
     '--pids-limit','100','--memory','512m','--cpus','1.5','--tmpfs','/tmp:rw,nosuid,nodev,size=64m',
-    '--mount','type=volume,src='+profile.volume+',dst=/home/jam/.codex',...(workspace?['--mount','type=bind,src='+workspace.root+',dst=/review,readonly','--mount','type=bind,src='+workspace.audit+',dst=/audit']:[]),profile.image,
+    ...(runtime?['--user',runtime.user,'--env','CODEX_HOME=/home/jam/.codex']:[]),
+    '--mount',runtime?.mount??'type=volume,src='+profile.volume+',dst=/home/jam/.codex',...(workspace?['--mount','type=bind,src='+workspace.root+',dst=/review,readonly','--mount','type=bind,src='+workspace.audit+',dst=/audit']:[]),profile.image,
+    ...(runtime?['-F',runtime.lock,'/bin/codex']:[]),
     'exec','--skip-git-repo-check','--ephemeral','--ignore-user-config','--ignore-rules','--sandbox','read-only',
     '-c','web_search="disabled"','-c','approval_policy="never"'];
   for(const feature of ['shell_tool','unified_exec','apps','plugins','multi_agent','computer_use',...(!workspace?['code_mode_host']:[]),'shell_snapshot','sleep_tool'])
@@ -54,14 +58,14 @@ async function consultCodex({profile,packet,signal,phase,onOutput,onModel,worksp
   if(workspace)for(const tool of ['workspace_list','workspace_read','workspace_search'])args.push('-c','mcp_servers.jam_workspace.tools.'+tool+'.approval_mode="writes"');
   args.push('--color','never','-');
   const child=spawn('docker',args,{stdio:['pipe','pipe','pipe'],signal});
-  let output='',diagnostic='',header='',overflow=false;
+  let output='',diagnostic='',header='',overflow=false,observedModel;
   child.stdout.on('data',chunk=>{onOutput?.(chunk.length);if(Buffer.byteLength(output)<65536)output+=chunk.toString();else overflow=true;});
   child.stderr.on('data',chunk=>{
     diagnostic=(diagnostic+chunk.toString()).slice(-4000);
     if(header.length<4096){
       header=(header+chunk.toString()).slice(0,4096);
       const model=/^model:\s*([A-Za-z0-9._/-]+)[ \t]*\r?\n/m.exec(header)?.[1];
-      if(model)onModel?.(model);
+      if(model){observedModel=model;onModel?.(model);}
     }
   });
   child.stdin.on('error',()=>{});
@@ -75,6 +79,7 @@ async function consultCodex({profile,packet,signal,phase,onOutput,onModel,worksp
       const unavailable=reason==='auth'||reason==='quota';
       throw Object.assign(Error(unavailable?'Subscription unavailable or rate limited':'Codex CLI failed to return advice'),{unavailable,reason});
     }
+    if(runtime && observedModel!==profile.model)throw Error('Linux Codex did not report the configured model');
     return output.trim();
   }finally{if(signal.aborted)await exec('docker',['rm','-f',name],{timeout:12000}).catch(()=>{});}
 }
@@ -117,7 +122,7 @@ export async function consultAll(entries,phase,packet,adapters={codex:consultCod
       }
       receipt={...identity,status:'ok',text:result.trim().slice(0,6000)};
     }catch(error){
-      receipt={...identity,status:error.unavailable?'unavailable':'error',text:signal.aborted?'Configured consultation timeout reached':failureMessages[error.reason]??(error.unavailable?'Provider subscription unavailable':error.transient?'Temporary provider failure during consultation':'Provider could not complete this consultation')};
+      receipt={...identity,status:error.unavailable?'unavailable':'error',...(signal.aborted?{failure:'deadline'}:error.reason in failureMessages?{failure:error.reason}:{}),text:signal.aborted?'Configured consultation timeout reached':failureMessages[error.reason]??(error.unavailable?'Provider subscription unavailable':error.transient?'Temporary provider failure during consultation':'Provider could not complete this consultation')};
     }
     if(heartbeat)clearInterval(heartbeat);
     const finishedAt=new Date().toISOString();

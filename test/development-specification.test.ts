@@ -5,6 +5,13 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
 	developmentContract,
+	developmentGovernanceAmendment,
+	hasAppliedDevelopmentRecovery,
+	pinDevelopmentRecovery,
+	recoveredArchitectureReceipt,
+	savedDevelopmentContract,
+	verifiedGovernanceProposal,
+	developmentProposalInstructions,
 	pinDevelopmentContract,
 	prepareDevelopmentSpecification,
 	recordedArchitectSpecification,
@@ -201,4 +208,240 @@ test("old architect receipts retain their attachment bytes", async (t) => {
 	};
 	await atomicJson(join(folder, "architect.json"), legacy);
 	assert.deepEqual(await recordedArchitectSpecification(folder), legacy);
+});
+
+test("trusted Dev-only execution restriction stays separate from test evidence", () => {
+	const restriction = "No production deployment or Stable promotion.";
+	const scoped = {
+		...approval,
+		body:
+			approval.body + " " + restriction + " Keep the existing release rules.",
+	};
+	const paths = ["src/example.ts", "test/example.test.ts"];
+	const compiled = {
+		...recipe,
+		recipe: "typescript-compiled",
+		checks: recipe.checks.slice(0, 4),
+		publicationScope: "dev-only",
+	};
+	const contract = developmentContract(
+		37,
+		scoped,
+		"a".repeat(40),
+		paths,
+		compiled,
+	);
+	const design = {
+		...proposal,
+		coverage: [{ requirement, checks: ["worker-green"] }],
+	};
+	assert.match(
+		developmentProposalInstructions(contract, scoped),
+		/trusted Dev-only.*No production deployment/,
+	);
+	const rendered = renderDevelopmentSpecification(
+		contract,
+		scoped,
+		JSON.stringify(design),
+	);
+	assert.match(
+		rendered,
+		/## Execution restriction\n\nNo production deployment or Stable promotion/,
+	);
+	assert.throws(
+		() =>
+			renderDevelopmentSpecification(
+				contract,
+				scoped,
+				JSON.stringify({
+					...design,
+					coverage: [{ requirement: restriction, checks: ["combined-green"] }],
+				}),
+			),
+		/cannot be certified/,
+	);
+	assert.throws(
+		() =>
+			renderDevelopmentSpecification(
+				contract,
+				scoped,
+				JSON.stringify({
+					...design,
+					coverage: [
+						{
+							requirement: "No production deployment",
+							checks: ["combined-green"],
+						},
+					],
+				}),
+			),
+		/cannot be certified/,
+	);
+	assert.throws(
+		() =>
+			renderDevelopmentSpecification(
+				contract,
+				scoped,
+				JSON.stringify({
+					...design,
+					unsupported: [
+						{
+							requirement: restriction,
+							reason:
+								"The signed card separately requests independent publication audit evidence.",
+						},
+					],
+				}),
+			),
+		UnsupportedDevelopmentProof,
+	);
+	for (const example of ["> " + restriction, "```\n" + restriction + "\n```"]) {
+		const quoted = { ...approval, body: approval.body + "\n\n" + example };
+		const quotedContract = developmentContract(
+			37,
+			quoted,
+			"a".repeat(40),
+			paths,
+			compiled,
+		);
+		assert.doesNotMatch(
+			developmentProposalInstructions(quotedContract, quoted),
+			/trusted Dev-only/,
+		);
+	}
+	const { publicationScope: _, ...legacy } = compiled;
+	const previous = developmentContract(
+		37,
+		scoped,
+		"a".repeat(40),
+		paths,
+		legacy,
+	);
+	assert.doesNotMatch(
+		renderDevelopmentSpecification(previous, scoped, JSON.stringify(design)),
+		/## Execution restriction/,
+	);
+});
+
+test("a Dev-only amendment preserves the original contract, behavioral proof, and receipt across restart", async (t) => {
+	const folder = await mkdtemp(join(tmpdir(), "jam-governance-amendment-"));
+	t.after(() => rm(folder, { recursive: true, force: true }));
+	const governance = "No production deployment or Stable promotion.";
+	const scoped = { ...approval, body: approval.body + "\n" + governance };
+	const common = {
+		...recipe,
+		recipe: "typescript-compiled",
+		checks: recipe.checks.slice(0, 4),
+	};
+	const paths = ["src/example.ts", "test/example.test.ts"];
+	const original = developmentContract(
+		37,
+		scoped,
+		"a".repeat(40),
+		paths,
+		common,
+	);
+	const next = developmentContract(37, scoped, original.base, paths, {
+		...common,
+		identity: "7".repeat(64),
+		publicationScope: "dev-only",
+	});
+	const unsupported = [
+		{ requirement: governance, reason: "The tests describe behavior." },
+	];
+	const draft = {
+		...proposal,
+		coverage: [{ requirement, checks: ["worker-green"] }],
+		unsupported,
+	};
+	const source = {
+		output: JSON.stringify(draft),
+		dispatchIdentity: "original",
+	};
+	await pinDevelopmentContract(folder, original);
+	await atomicJson(join(folder, "architect.json"), source);
+	const amended = developmentGovernanceAmendment(
+		original,
+		original,
+		next,
+		scoped,
+		source.output,
+	);
+	assert.ok(amended);
+	assert.equal(
+		developmentGovernanceAmendment(
+			original,
+			{ ...original, base: "d".repeat(40) },
+			next,
+			scoped,
+			source.output,
+		),
+		undefined,
+	);
+	assert.equal(
+		developmentGovernanceAmendment(
+			original,
+			original,
+			next,
+			scoped,
+			JSON.stringify({
+				...draft,
+				unsupported: [
+					...unsupported,
+					{ requirement, reason: "Unit tests cannot prove this." },
+				],
+			}),
+		),
+		undefined,
+	);
+	assert.throws(
+		() =>
+			verifiedGovernanceProposal(
+				JSON.stringify({
+					...draft,
+					unsupported: [],
+					notes: ["Changed behavior."],
+				}),
+				amended,
+			),
+		/changed the approved/,
+	);
+	const authorization = "3".repeat(64);
+	const receipt = { output: amended, dispatchIdentity: "supplemental" };
+	await atomicJson(join(folder, recoveredArchitectureReceipt), receipt);
+	assert.equal(
+		await hasAppliedDevelopmentRecovery(folder, authorization),
+		false,
+	);
+	assert.deepEqual(await savedDevelopmentContract(folder), original);
+	await pinDevelopmentRecovery(folder, original, next, authorization);
+	assert.equal(
+		await hasAppliedDevelopmentRecovery(folder, authorization),
+		true,
+	);
+	await assert.rejects(
+		hasAppliedDevelopmentRecovery(folder, "4".repeat(64)),
+		/authorization changed/,
+	);
+	await pinDevelopmentContract(folder, next);
+	await assert.rejects(
+		pinDevelopmentContract(folder, original),
+		/differs from the pinned/,
+	);
+	assert.match(
+		await prepareDevelopmentSpecification(folder, next, scoped, receipt),
+		/## Execution restriction/,
+	);
+	assert.equal(
+		(await recordedArchitectSpecification(folder)).dispatchIdentity,
+		"supplemental",
+	);
+	await atomicJson(join(folder, recoveredArchitectureReceipt), {
+		...receipt,
+		output: amended + " ",
+	});
+	await assert.rejects(
+		savedDevelopmentContract(folder),
+		/supplemental receipt/,
+	);
 });

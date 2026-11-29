@@ -2,9 +2,16 @@
 # Install a persistent receiver and the operator's scoped Git publisher as user services.
 set -euo pipefail
 umask 077
+shared=0
+if [[ "${1:-}" == --shared ]]; then shared=1; shift; fi
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-  echo 'Usage: install-service.sh /path/to/service.env [/path/to/publisher.json]' >&2
+  echo 'Usage: install-service.sh [--shared] /path/to/service.env [/path/to/publisher.json]' >&2
   exit 2
+fi
+if systemctl --user is-active --quiet jam-bot-bootstrap.service ||
+   systemctl --user is-enabled --quiet jam-bot-bootstrap.service; then
+  echo 'Stop and disable jam-bot-bootstrap.service before installing the credentialed receiver.' >&2
+  exit 1
 fi
 config=$(realpath "$1")
 publisher=${2:-}
@@ -33,8 +40,21 @@ for setting in UID GID; do
   fi
 done
 install -m 600 "$root/compose.service.yaml" "$base/compose.service.yaml"
-compose=("$docker_path" compose --env-file "$base/service.env" -f "$base/compose.service.yaml")
+compose_names=(-f compose.service.yaml)
+compose_files=(-f "$base/compose.service.yaml")
+if [[ "$shared" == 1 ]]; then
+  install -m 600 "$root/compose.service.shared.yaml" "$base/compose.service.shared.yaml"
+  compose_names+=(-f compose.service.shared.yaml)
+  compose_files+=(-f "$base/compose.service.shared.yaml")
+fi
+compose=("$docker_path" compose --env-file "$base/service.env" "${compose_files[@]}")
 "${compose[@]}" config --quiet
+if [[ "$shared" == 0 ]]; then
+  legacy_secrets=$("${compose[@]}" config --format json | "$node_path" -p 'Object.values(JSON.parse(require("fs").readFileSync(0)).secrets).map(value=>value.file).join("\n")')
+  while IFS= read -r file; do
+    [[ -n "$file" && -r "$file" ]] || { echo "Configure readable legacy receiver secrets." >&2; exit 1; }
+  done <<< "$legacy_secrets"
+fi
 image=$("${compose[@]}" config --images)
 if ! "$docker_path" image inspect "$image" >/dev/null 2>&1; then
   if [[ "$image" != jam-bot-local-service:latest ]]; then echo 'Load the selected receiver image before installation.' >&2; exit 1; fi
@@ -50,7 +70,9 @@ runtime=$("${compose[@]}" config --format json | "$node_path" -p "JSON.parse(req
   fi' sh "$runtime"
 exchange=$("${compose[@]}" config --format json | "$node_path" -p "JSON.parse(require('fs').readFileSync(0)).services.receiver.volumes.find(v=>v.target==='/var/lib/jam-profile-exchange').source")
 case "$exchange" in *[\"\%\\\$]*|*$'\n'*) echo 'Unsupported publisher exchange path' >&2; exit 1;; esac
-install -m 600 "$root/scripts/macos/validation-recovery.mjs" "$root/scripts/macos/profile-broker.mjs" "$root/scripts/macos/integration-pr.mjs" "$root/scripts/macos/git-scope.mjs" "$root/scripts/macos/profile-recipes.mjs" "$root/scripts/macos/own-management-smoke.mjs" "$root/scripts/macos/static-quality.mjs" "$root/scripts/macos/unit-reporter.mjs" "$root/scripts/macos/calculator-deployment.mjs" "$root/scripts/macos/consultant-workspace.mjs" "$root/scripts/macos/consultants.mjs" "$root/scripts/macos/antigravity-consultant.mjs" "$base/publisher/"
+install -m 600 "$root/scripts/macos/validation-recovery.mjs" "$root/scripts/macos/profile-broker.mjs" "$root/scripts/macos/integration-pr.mjs" "$root/scripts/macos/git-scope.mjs" "$root/scripts/macos/profile-recipes.mjs" "$root/scripts/macos/static-quality.mjs" "$root/scripts/macos/unit-reporter.mjs" "$root/scripts/macos/calculator-deployment.mjs" "$root/scripts/macos/consultant-workspace.mjs" "$root/scripts/macos/consultants.mjs" "$root/scripts/macos/antigravity-consultant.mjs" "$root/scripts/macos/linux-adviser-runtime.mjs" "$base/publisher/"
+install -d -m 700 "$base/ci-onboarding"
+install -m 600 "$root/scripts/ci-onboarding/"{publisher-transport,publisher-preflight,app-publisher-credential,app-publisher-git-helper}.mjs "$base/ci-onboarding/"
 install -m 600 "$root/dist/src/project-values-reader.js" "$root/dist/src/profile-card.js" "$root/dist/src/broker-approval.js" "$base/publisher/runtime/"
 printf '%s\n' '{"type":"module"}' > "$base/publisher/runtime/package.json"
 if [[ -n "$publisher" ]]; then
@@ -71,9 +93,9 @@ StartLimitIntervalSec=0
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=%h/.jam-bot/service
-ExecStart="$docker_path" compose --env-file service.env -f compose.service.yaml up --wait --wait-timeout 90 -d
-ExecReload="$docker_path" compose --env-file service.env -f compose.service.yaml up --wait --wait-timeout 90 -d
-ExecStop="$docker_path" compose --env-file service.env -f compose.service.yaml stop --timeout 30
+ExecStart="$docker_path" compose --env-file service.env ${compose_names[*]} up --wait --wait-timeout 90 -d
+ExecReload="$docker_path" compose --env-file service.env ${compose_names[*]} up --wait --wait-timeout 90 -d
+ExecStop="$docker_path" compose --env-file service.env ${compose_names[*]} stop --timeout 30
 TimeoutStartSec=120
 Restart=on-failure
 RestartSec=5

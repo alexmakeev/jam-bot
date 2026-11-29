@@ -1,14 +1,38 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
 	exactNativeTerminalSubmission,
 	nativeFollowupReceipt,
+	nativeMailboxBodies,
 	nativeTerminalPasteDisplayed,
 	nativeTerminalPasteEnabled,
 } from "../src/native-teammate.js";
+
+test("native mailbox binds the sender and payload within each complete frame", () => {
+	const greeting = "Another Claude session sent a message:\n";
+	const frame = (sender: string, output: string) =>
+		'<teammate-message teammate_id="' + sender + '" color="blue">\n' + output + "\n</teammate-message>";
+	const architect = frame("architect-integration", '{"type":"idle_notification"}');
+	const manager = frame("manager-1", "original-challenge");
+	assert.deepEqual(nativeMailboxBodies(greeting+architect+"\n\n"+manager,"manager-1"),["original-challenge"]);
+	assert.deepEqual(nativeMailboxBodies(greeting+frame("manager-1","other")+"\n"+frame("manager-2","original-challenge"),"manager-1"),["other"]);
+	assert.deepEqual(nativeMailboxBodies(greeting+frame("manager-2","prefix\n"+manager),"manager-1"),[]);
+	assert.deepEqual(nativeMailboxBodies(greeting+manager+"\n"+manager,"manager-1"),["original-challenge","original-challenge"]);
+	assert.deepEqual(nativeMailboxBodies(greeting+manager+"unframed","manager-1"),[]);
+	assert.deepEqual(nativeMailboxBodies(greeting+'<agent-message from="manager-1">\nlegacy\n</agent-message>',"manager-1"),["legacy"]);
+});
+
+test("actual native coalesced framing permits the fixed harness notice only", async () => {
+	const {framing,participant} = JSON.parse(await readFile(new URL("../../test/fixtures/native-2.1.325-mailbox.json", import.meta.url),"utf8"));
+	const wire = framing.replace("<PAYLOAD>","exact challenge").replace("<PAYLOAD>","idle preview");
+	assert.deepEqual(nativeMailboxBodies(wire,participant),["exact challenge","idle preview"]);
+	assert.deepEqual(nativeMailboxBodies(wire,"other-manager"),[]);
+	assert.deepEqual(nativeMailboxBodies(wire+"\nadditional content",participant),[]);
+	assert.deepEqual(nativeMailboxBodies(wire.replace("\nexact challenge\n","\nnot the original challenge\n"),participant),["not the original challenge","idle preview"]);
+});
 
 test("terminal submission waits for active bracketed paste and evidence of the staged buffer", () => {
 	assert.equal(nativeTerminalPasteEnabled("console"), false);

@@ -27,6 +27,28 @@ function branch(row: Record<string, SQLOutputValue>): ReadyBranch {
 	};
 }
 
+export function activeIntegrationRound(
+	db: DatabaseSync,
+	id: string,
+	round: number,
+	expected: readonly ReadyBranch[],
+) {
+	if (!db.prepare("SELECT 1 FROM integration_batches WHERE id=? AND state='active'").get(id))
+		return false;
+	const actual = db.prepare("SELECT issue,branch,sha,superseded FROM integration_heads WHERE batch=? ORDER BY readyAt,rowid").all(id);
+	return actual.length === expected.length &&
+		actual.every((row, index) => {
+			const entry = expected[index];
+			return entry && row.superseded === 0 && row.issue === entry.issue && row.branch === entry.branch && row.sha === entry.sha;
+		}) && integrationReviewRound(db, id) === round;
+}
+
+function integrationReviewRound(db: DatabaseSync, id: string) {
+	if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_retries'").get())
+		return 0;
+	return Number(db.prepare("SELECT count(*) AS n FROM integration_retries WHERE batch=?").get(id)!.n);
+}
+
 /** One queue per already-bound repository journal. Times are UTC epoch milliseconds. */
 export class IntegrationQueue {
 	constructor(private readonly db: DatabaseSync) {
@@ -171,19 +193,7 @@ export class IntegrationQueue {
 	}
 
 	reviewRound(id: string): number {
-		if (
-			!this.db
-				.prepare(
-					"SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_retries'",
-				)
-				.get()
-		)
-			return 0;
-		return Number(
-			this.db
-				.prepare("SELECT count(*) AS n FROM integration_retries WHERE batch=?")
-				.get(id)!.n,
-		);
+		return integrationReviewRound(this.db, id);
 	}
 
 	retryFailed(id: string, operator: string, reason: string): void {
@@ -242,6 +252,7 @@ export class IntegrationQueue {
 		result: "integrated" | "failed",
 		options: {
 			retryIssues?: readonly number[];
+			correctedIssues?: readonly number[];
 			dependencyHold?: { issue: number; epoch: number };
 		} = {},
 	): void {
@@ -255,6 +266,14 @@ export class IntegrationQueue {
 			const unaffected = options.retryIssues ?? [];
 			if (unaffected.length && result !== "failed")
 				throw new Error("Only a failed batch can release unaffected heads");
+			for (const issue of new Set(options.correctedIssues ?? [])) {
+				if (result !== "failed" || unaffected.includes(issue) || this.db.prepare(`
+					UPDATE integration_heads SET superseded=1 WHERE issue=? AND batch=? AND superseded=0
+					AND EXISTS(SELECT 1 FROM intake WHERE issue=? AND nativeVerdicts=1 AND workerState='pending'
+						AND json_valid(specCheckpoint) AND json_extract(specCheckpoint,'$.nativeCorrection') LIKE 'native-integration-fix:%')`)
+					.run(issue, id, issue).changes !== 1)
+					throw Error("Old integration head cannot be retired before verified correction return");
+			}
 			const hold = options.dependencyHold;
 			if (
 				hold &&

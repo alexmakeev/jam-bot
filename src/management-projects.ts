@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { profileKinds } from "./profile-card.js";
@@ -132,9 +133,45 @@ export function pausedRepositories(state: string): Set<number> {
 	);
 }
 
+export function managedTopicBinding(state: string, repository: string) {
+	const path = join(state, "management.sqlite");
+	if (!existsSync(path)) return;
+	const db = new DatabaseSync(path, { readOnly: true });
+	try {
+		const row = db
+			.prepare(`SELECT p.repoId,p.repository,p.installation,l.directory,d.kind,d.environment
+			FROM projects p LEFT JOIN project_locations l USING(repoId) LEFT JOIN defaults d USING(repoId)
+			WHERE p.repository=? AND COALESCE(l.paused,0)=0`)
+			.get(repositoryName.parse(repository));
+		if (!row || row.repository !== repository) return;
+		const directory =
+			typeof row.directory === "string"
+				? row.directory
+				: join(state, "projects", repository);
+		const location = relative(state, directory);
+		if (!location || location.startsWith(".."))
+			throw Error("Managed topic is outside its registered state");
+		return {
+			state: directory,
+			topic: {
+				repoId: z.int().positive().parse(row.repoId),
+				repository,
+				installation: z.int().positive().parse(row.installation),
+				cwd: join(directory, "leo"),
+				defaultClass: row.kind == null ? undefined : workClass.parse(row.kind),
+				defaultEnvironment:
+					typeof row.environment === "string" ? row.environment : undefined,
+			},
+		};
+	} finally {
+		db.close();
+	}
+}
+
 export async function restoreManagedTopics(
 	state: string,
 	routes: Map<string, TopicRuntime>,
+	retired: ReadonlySet<number> = new Set(),
 ) {
 	for (const [key, route] of routes) {
 		const paused = catalog(
@@ -157,7 +194,7 @@ export async function restoreManagedTopics(
 			.all(),
 		defaults: db.prepare("SELECT repoId,kind,environment FROM defaults").all(),
 	}));
-	for (const row of projects)
+	for (const row of projects.filter((row) => !retired.has(Number(row.repoId))))
 		await attach(state, routes, {
 			repoId: Number(row.repoId),
 			repository: String(row.repository),
@@ -183,6 +220,7 @@ export function projectConnector(
 	inspect: Inspector = inspectProject,
 	onRemoved: (route: TopicRuntime) => Promise<void> = async () => {},
 	gate: (repository: string, paused: boolean) => Promise<void> = async () => {},
+	retired: ReadonlySet<number> = new Set(),
 ) {
 	let update = Promise.resolve();
 	const serial = <T>(operation: () => Promise<T>) => {
@@ -212,6 +250,8 @@ export function projectConnector(
 					"Verify the GitHub App installation and repository Issues write access.",
 				);
 			}
+			if (retired.has(binding.repoId))
+				throw new ManagementError(409, "repository_retired", "Repository is retired on this receiver.");
 			if (
 				expected &&
 				(binding.repoId !== expected.repoId ||

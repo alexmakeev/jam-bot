@@ -11,7 +11,7 @@ import {
 	type ConsultationProgress,
 	type WorkspaceInspection,
 } from "./profile-checkout.js";
-import { atomicJson, readJson } from "./storage.js";
+import { atomicJson, claimJson, readJson } from "./storage.js";
 import { localSpecificationIndex } from "./workspace-snapshot.js";
 import type { TaskApproval } from "./task-approval.js";
 
@@ -31,17 +31,37 @@ const adviceSchema = z
 			startedAt: z.iso.datetime().optional(),
 			finishedAt: z.iso.datetime().optional(),
 			status: z.enum(["ok", "unavailable", "error"]),
+			failure: z.enum(["auth", "quota", "network", "deadline", "refusal"]).optional(),
 			text: z.string().max(6000),
 		}),
 	)
 	.max(12);
 type Advice = z.infer<typeof adviceSchema>;
+const adviserPin = z.strictObject({
+	name: z.string().min(1).max(80), provider: z.enum(["codex", "antigravity"]),
+	model: z.string().min(1).max(100), effort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).optional(),
+});
+export type AdviserPin = z.infer<typeof adviserPin>;
+
+export function nativeAdviserPins() {
+	const pins = z.array(adviserPin).min(1).max(12).parse(JSON.parse(process.env.JAM_NATIVE_ADVISER_PINS ?? "null"));
+	if (new Set(pins.map(pin => pin.name)).size !== pins.length)
+		throw Error("Native adviser recipe has duplicate identities");
+	return pins;
+}
+
+function checkAdviserPins(advice: Advice, pins: readonly AdviserPin[]) {
+	if (advice.length !== pins.length || pins.some(pin =>
+		advice.filter(item => item.name === pin.name && item.provider === pin.provider &&
+			item.model === pin.model && item.effort === pin.effort).length !== 1))
+		throw Error("Advice does not match the pinned adviser recipe");
+}
 type Fields = Record<string, string>;
 type Card = { issue: number; approval: TaskApproval };
 export type DecisionInput =
 	| { kind: "in_flight"; evidence: ConsultationProgress }
 	| { kind: "confirmed_failure" | "retry_exhausted"; evidence: Advice };
-export type Decide = (input: DecisionInput) => Promise<string>;
+export type Decide = (input: DecisionInput) => Promise<string | { choice: "RETRY" | "CONTINUE" | "ESCALATE"; reason: string }>;
 interface Evidence {
 	phase: ReviewPhase;
 	repository: string;
@@ -123,6 +143,8 @@ export async function externalReview(
 	report?: (topic: Topic, issue: number, record: Evidence) => Promise<void>,
 	revision?: string,
 	onSubmitted?: Parameters<typeof exchange>[5],
+	waitingPolicy?: "durable",
+	pins?: readonly AdviserPin[],
 ): Promise<ExternalReview> {
 	const values = cards.length
 		? await profileContext(state, cards[0]!.issue)
@@ -291,9 +313,11 @@ export async function externalReview(
 		)
 			return prior.decision;
 		const output = await decide(input);
-		const decision = /^\s*(WAIT|RETRY|CONTINUE|ESCALATE)\b/i
-			.exec(output)?.[1]
-			?.toUpperCase();
+		const decision = typeof output === "string"
+			? (/^\s*(WAIT|RETRY|CONTINUE|ESCALATE)\b/i.exec(output)?.[1]?.toUpperCase())
+			: output.choice;
+		if (waitingPolicy === "durable" && typeof output === "string")
+			throw Error("Durable consultation requires an authenticated typed decision");
 		if (
 			!decision ||
 			(input.kind === "retry_exhausted" &&
@@ -303,10 +327,12 @@ export async function externalReview(
 			throw Error(
 				"Stage owner did not provide a consultation recovery decision",
 			);
-		await atomicJson(
-			join(state, "consultations", inputDigest + "." + input.kind + ".json"),
-			{ at: new Date().toISOString(), phase, input, decision, output },
-		);
+		if (!(await claimJson(choicePath, { at: new Date().toISOString(), phase, input, decision, output }))) {
+			const winner = await readJson<{ input: DecisionInput; decision: string }>(choicePath);
+			if (winner.decision !== decision || winner.input.kind !== input.kind ||
+				(input.kind !== "in_flight" && JSON.stringify(winner.input) !== JSON.stringify(input)))
+				throw Error("Original consultation decision conflicts with a recorded outcome");
+		}
 		notify(
 			input.kind + "-" + decision,
 			owner +
@@ -361,12 +387,13 @@ export async function externalReview(
 				...(workspace ? { sha: revision, workspace } : {}),
 			},
 			signal,
-			onSlow,
+			waitingPolicy === "durable" ? undefined : onSlow,
 			progress(false),
 			onSubmitted,
 		);
 		// Older brokers must be upgraded before enabling this work profile.
 		const advice = adviceSchema.parse(result.advice);
+		if (pins) checkAdviserPins(advice, pins);
 		record = {
 			phase,
 			repository: topic.repository,
@@ -375,7 +402,7 @@ export async function externalReview(
 			advice,
 			...(result.inspection ? { inspection: [result.inspection] } : {}),
 		};
-		await atomicJson(path, record);
+		if (!(await claimJson(path, record))) record = await readJson<Evidence>(path);
 	}
 	if (
 		record.repository !== topic.repository ||
@@ -384,7 +411,23 @@ export async function externalReview(
 		JSON.stringify(record.cards) !== JSON.stringify(ids)
 	)
 		throw Error("Consultation evidence identity changed");
+	if (waitingPolicy === "durable") {
+		const saved = await readJson<{ input: DecisionInput; decision: string }>(
+			join(state, "consultations", inputDigest + ".in_flight.json"),
+		).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== "ENOENT") throw error;
+			return undefined;
+		});
+		if (saved) {
+			if (saved.input.kind !== "in_flight" || saved.input.evidence.phase !== phase ||
+				!["WAIT", "ESCALATE"].includes(saved.decision))
+				throw Error("Recorded consultation decision requires reconciliation");
+			if (saved.decision === "ESCALATE")
+				throw new ConsultationEscalation("The original consultation has an accepted escalation");
+		}
+	}
 	let advice = adviceSchema.parse(record.advice);
+	if (pins) checkAdviserPins(advice, pins);
 	for (const result of record.attempts?.[0] ?? advice)
 		notify(
 			result.name + result.status,
@@ -399,6 +442,8 @@ export async function externalReview(
 				owner +
 				" evaluates the response.",
 		);
+	if (pins && advice.some(a => a.status !== "ok" && a.failure !== "network"))
+		throw new ConsultationEscalation("Pinned adviser evidence requires reconciliation; no retry for unavailable or unclassified outcomes");
 	const retry = advice.filter((a) => a.status === "error").map((a) => a.name);
 	let decision: string | undefined;
 	if (retry.length && !record.attempts?.length)
@@ -420,7 +465,7 @@ export async function externalReview(
 				...(workspace ? { sha: revision, workspace } : {}),
 			},
 			signal,
-			onSlow,
+			waitingPolicy === "durable" ? undefined : onSlow,
 			progress(true),
 		);
 		const received = adviceSchema.parse(result.advice);
@@ -428,12 +473,11 @@ export async function externalReview(
 			received.length !== retry.length ||
 			!retry.every(
 				(name) =>
-					received.filter(
-						(a) =>
-							a.name === name &&
-							a.provider ===
-								advice.find((original) => original.name === name)?.provider,
-					).length === 1,
+					received.filter((a) => {
+						const original = advice.find(entry => entry.name === name);
+						return a.name === name && a.provider === original?.provider &&
+							a.model === original.model && a.effort === original.effort;
+					}).length === 1,
 			)
 		)
 			throw Error("Consultant retry returned different profiles");
@@ -468,6 +512,8 @@ export async function externalReview(
 	}
 	if (record.attempts?.length && advice.some((a) => a.status === "error"))
 		decision = await choose({ kind: "retry_exhausted", evidence: advice });
+	if (pins && advice.some(adviser => adviser.status !== "ok" || !adviser.text.trim()))
+		throw new ConsultationEscalation("Pinned adviser evidence is incomplete");
 	for (const adviser of advice)
 		adviserUpdate({ ...adviser, reason: adviser.text }, "final");
 	if (workspace) {

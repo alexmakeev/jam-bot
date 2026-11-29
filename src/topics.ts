@@ -1,3 +1,4 @@
+import { preflightOwnPilot } from "./own-pilot.js";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { profileKinds } from "./profile-card.js";
@@ -8,6 +9,8 @@ export interface TopicRuntime {
 	topic: Topic;
 	state: string;
 	journal: Journal;
+	structuredSandbox?: true;
+	devLeo?: import("./dev-structured-stage.js").DevBinding;
 }
 
 function binding(value: unknown): Binding {
@@ -40,6 +43,8 @@ export function topicKey(installation: number, repoId: number): string {
 	return installation + "/" + repoId;
 }
 
+import { retiredRepositoryIds } from "./retired-repositories.js";
+
 export function configuredTopics(root: string, env = process.env) {
 	const additional: unknown = JSON.parse(env.JAM_ADDITIONAL_TOPICS || "[]");
 	if (!Array.isArray(additional))
@@ -55,6 +60,9 @@ export function configuredTopics(root: string, env = process.env) {
 			]
 		: [];
 	const topics = [...primary, ...additional.map(binding)];
+	const retired = retiredRepositoryIds(env);
+	if (topics.some((topic) => retired.has(topic.repoId)))
+		throw new Error("Static topic is retired on this receiver");
 	if (
 		new Set(topics.map((topic) => topic.repoId)).size !== topics.length ||
 		new Set(topics.map((topic) => topic.repository.toLowerCase())).size !==
@@ -74,11 +82,13 @@ export async function openTopic(
 	state: string,
 	topic: Topic,
 ): Promise<TopicRuntime> {
+	preflightOwnPilot(state,topic);
 	await mkdir(topic.cwd, { recursive: true, mode: 0o700 });
 	const journal = new Journal(join(state, "intake.sqlite"));
 	try {
+		const route = { topic, state, journal };
 		journal.start(topic);
-		return { topic, state, journal };
+		return route;
 	} catch (error) {
 		journal.db.close();
 		throw error;

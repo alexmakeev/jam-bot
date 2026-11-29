@@ -408,3 +408,25 @@ test("a cached mandatory review retains its producing attempt and rejects an inc
 	});
 	await assert.rejects(mandatoryReview(job, noop, deps), /could not complete/);
 });
+
+test("a private authority reset retains only safe diagnostics and never retries a review", async t => {
+	const { PrivateTunnelConnectionError } = await import("../src/shared-app-peer-http.js");
+	const job = await project(t);
+	let calls = 0;
+	const deps = {
+		run: async () => {
+			calls++;
+			throw new PrivateTunnelConnectionError("ECONNRESET", false);
+		},
+		observe: async () => ({}),
+		pause: noop,
+		graceMs: 0,
+	};
+	for (let i = 0; i < 2; i++)
+		await assert.rejects(mandatoryReview(job, noop, deps), /could not verify GitHub App authority/);
+	assert.equal(calls, 1);
+	const checkpoint = JSON.parse(await readFile(join(job.state, "mandatory-reviews",
+		"consultant-21-" + job.revision + ".json"), "utf8"));
+	assert.deepEqual(checkpoint.connectionFailure, { code: "ECONNRESET", reusedSocket: false });
+	assert.equal(checkpoint.attempts.length, 1);
+});

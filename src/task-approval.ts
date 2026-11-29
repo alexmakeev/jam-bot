@@ -1,9 +1,12 @@
 import { appReader, GitHubRequestError, issueClient } from "./github-app.js";
+import { fingerprint } from "./work-progress.js";
+import type { SQLOutputValue } from "node:sqlite";
 import type { GitHubActor } from "./github-authorization.js";
 import type { ProfileCard } from "./profile-card.js";
-import type { Intake, Topic } from "./intake-journal.js";
+import { decodeIntake, type Intake, type Topic } from "./intake-journal.js";
 
 export interface TaskApproval {
+  issueId?: number;
 	actor: GitHubActor;
 	author: GitHubActor;
 	kind?: ProfileCard["kind"];
@@ -47,6 +50,14 @@ export function approvalFromEvent(event: Intake): TaskApproval {
 		body: event.body,
 		typeId: event.typeId,
 	};
+}
+
+export function approvalDigest(event: Intake, repoId: number, installation: number) {
+	return fingerprint(JSON.stringify([repoId, installation, approvalFromEvent(event)]));
+}
+
+export function intakeApprovalDigest(row: Record<string, SQLOutputValue>, repoId: number, installation: number) {
+	return approvalDigest(decodeIntake(row), repoId, installation);
 }
 
 type Reader = (path: string) => Promise<any>;
@@ -127,6 +138,7 @@ export async function validateTaskApproval(
 		const kind = taskClass(issue.labels);
 		if (
 			kind !== approval.kind ||
+      (approval.issueId !== undefined && issue.id !== approval.issueId) ||
 			issue.user?.id !== approval.author.id ||
 			issue.user?.type !== "User" ||
 			issue.number !== number ||

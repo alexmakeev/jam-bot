@@ -27,7 +27,6 @@ services:
       JAM_MANAGEMENT_TOKEN_FILE: /run/secrets/management-verifier
       JAM_MANAGEMENT_HOSTS: ${JAM_MANAGEMENT_HOSTS:-127.0.0.1:19739}
       JAM_DEPLOY_EXCHANGE: /var/lib/jam-management-exchange
-      JAM_OWN_PILOT_ISSUE: ${JAM_OWN_PILOT_ISSUE:-}
       JAM_DEFAULT_CLASS: ${JAM_DEFAULT_CLASS:-development}
       JAM_DEVELOPMENT_V2_REPOSITORIES: ${JAM_DEVELOPMENT_V2_REPOSITORIES:-}
       JAM_DEVELOPMENT_ADVICE_OVERLAP_REPOSITORIES: ${JAM_DEVELOPMENT_ADVICE_OVERLAP_REPOSITORIES:-}
@@ -38,7 +37,11 @@ services:
     ports:
       - "127.0.0.1:${JAM_HOST_PORT:-19739}:19739"
     volumes:
-      - state:/var/lib/jam
+      - type: volume
+        source: state
+        target: /var/lib/jam
+        volume:
+          nocopy: true
       - type: bind
         source: ${JAM_DEPLOY_EXCHANGE_SOURCE:-${HOME}/.jam-bot/management-exchange}
         target: /var/lib/jam-management-exchange
@@ -75,6 +78,6 @@ secrets:
   management-verifier:
     file: ${JAM_MANAGEMENT_VERIFIER_PATH:-${HOME}/.jam-bot/management/owner.sha256}
   app-key:
-    file: ${JAM_GITHUB_APP_KEY_PATH:?Set the absolute path to the App private key}
+    file: ${JAM_GITHUB_APP_KEY_PATH:-/run/jam-unconfigured/app-key}
   webhook:
-    file: ${JAM_WEBHOOK_SECRET_PATH:?Set the absolute path to the signing secret}
+    file: ${JAM_WEBHOOK_SECRET_PATH:-/run/jam-unconfigured/webhook}

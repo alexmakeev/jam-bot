@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
 	developmentRecipe,
+	developmentRecipePredecessor,
 	projectRecipes,
 	testCandidate,
 } from "../scripts/macos/profile-recipes.mjs";
@@ -104,6 +105,21 @@ test("Sandbox clear action is selected only by a positive issue number on an ena
 	);
 });
 
+test("ordinary sum browser coverage does not require a historical feature card", () => {
+	const project = {
+		image: "sha256:" + "8".repeat(64), recipe: "node-strip",
+		qualityGate: "development-static-v1", sumBrowserImage: "sha256:" + "7".repeat(64),
+	};
+	const load = (recipe) => projectRecipes({ projects: { "o/sandbox": recipe } });
+	assert.deepEqual(developmentRecipe(load(project)["o/sandbox"], 46, false).checks, [
+		"baseline", "assertion-red", "worker-green", "combined-green", "browser-sum",
+	]);
+	assert.throws(() => load({ ...project, runningTotalsCard: 0 }), /Invalid running totals/);
+	assert.throws(() => load({ ...project, sumBrowserImage: undefined, runningTotalsCard: 9 }), /Invalid running totals/);
+	assert.deepEqual(developmentRecipe(load({ ...project, runningTotalsCard: 9 })["o/sandbox"], 9, false).checks.slice(-2),
+		["browser-sum", "browser-runningTotals"]);
+});
+
 test("a projected Development recipe exposes only the actual phase and issue-selected checks", () => {
 	const project = {
 		image: "sha256:" + "8".repeat(64),
@@ -165,4 +181,50 @@ test("own compiled validation is scoped to its repository identity and offline i
 			/recipe scope/,
 		);
 	assert.throws(() => load("fixture/other", profile), /recipe scope/);
+	const scoped = developmentRecipe(profile, 41, false);
+	assert.equal(scoped.publicationScope, "dev-only");
+	assert.equal(
+		developmentRecipe(profile, 42, false).publicationScope,
+		undefined,
+	);
+	const deployable = {
+		...profile,
+		releaseProfile: { ...profile.releaseProfile, recipe: "fixture" },
+	};
+	const unscoped = developmentRecipe(deployable, 41, false);
+	assert.equal(unscoped.publicationScope, undefined);
+	assert.notEqual(scoped.identity, unscoped.identity);
+	const predecessor = developmentRecipePredecessor(profile, 41, false);
+	assert.deepEqual(predecessor, unscoped);
+	assert.equal(developmentRecipePredecessor(profile, 42, false), undefined);
+	assert.equal(developmentRecipePredecessor(deployable, 41, false), undefined);
+	assert.equal(developmentRecipePredecessor(profile, 41, true), undefined);
+	assert.notEqual(
+		developmentRecipePredecessor(
+			{ ...profile, image: "sha256:" + "a".repeat(64) },
+			41,
+			false,
+		).identity,
+		predecessor.identity,
+	);
+});
+
+test('scoped cohort rejects mixed identities and old broker requests', async () => {
+  const { allowsCohortRequest, scopedIssueCohort } = await import('../scripts/macos/profile-recipes.mjs');
+  const pins = [{number:52,issueId:1052},{number:53,issueId:1053},{number:54,issueId:1054}];
+  const project = {controlledCohort:pins};
+  const scope = scopedIssueCohort(project,true);
+  assert.deepEqual([...scope],[[52,1052],[53,1053],[54,1054]]);
+  assert.throws(()=>scopedIssueCohort(project,false),/cohort/);
+  assert.throws(()=>scopedIssueCohort({...project,controlledIssue:49},true),/cohort/);
+  for (const controlledCohort of [[pins[0]],[pins[0],pins[0]],[pins[0],{...pins[1],issueId:1052}]])
+    assert.throws(()=>scopedIssueCohort({controlledCohort},true),/cohort/);
+  const publish = issues => ({action:'publish',cards:issues.map(issue=>({issue}))});
+  assert.equal(allowsCohortRequest(scope,publish([52,53])),true);
+  assert.equal(allowsCohortRequest(scope,publish([52,49])),false);
+  assert.equal(allowsCohortRequest(scope,publish([52,52])),false);
+  assert.equal(allowsCohortRequest(scope,{action:'seed'}),true);
+  assert.equal(allowsCohortRequest(scope,{action:'seed',scope:'issue:54'}),true);
+  assert.equal(allowsCohortRequest(scope,{action:'seed',scope:'issue:38'}),false);
+  assert.equal(allowsCohortRequest(scope,{action:'project-profile',issue:49}),false);
 });

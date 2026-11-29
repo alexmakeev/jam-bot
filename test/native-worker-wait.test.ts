@@ -290,3 +290,40 @@ test("an unseen deferred role never becomes a replacement dispatch", async (t) =
 	);
 	assert.equal(sends, 1);
 });
+
+test("typed card-local holds preserve the unrelated original evidence and retain shared fences", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "native-local-hold-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const journal = new Journal(join(root, "intake.sqlite"));
+	t.after(() => journal.db.close());
+	const waits = new NativeWorkerWaits(journal.db, true);
+	const held = intent(1, ["src/held.ts"]);
+	const independent = intent(2, ["src/independent.ts"]);
+	for (const job of [held, independent]) {
+		journal.db.prepare("INSERT INTO intake(delivery,issue,action,title,body,state,workerState,nativeVerdicts) VALUES(?,?,'task','','','received','pending',1)")
+			.run(job.delivery, job.issue);
+	}
+	assert.equal(journal.nextWorker(undefined, () => true)?.delivery, held.delivery);
+	waits.park(held);
+	waits.recordVerifiedReply(held);
+	assert.equal(waits.resume(held), true);
+	journal.finishWorker(held.delivery, "Original typed local blocker", true);
+	assert.equal(waits.canAdmit(held.files), false);
+	assert.equal(journal.nextWorker(undefined, () => true, () => waits.canAdmit(independent.files))?.delivery, independent.delivery);
+	waits.park(independent);
+	assert.equal(nativeWorkerOwnsParkedStage(journal.db, independent), false);
+	assert.equal(nativeWorkerOwnsParkedStage(journal.db, independent, true), true);
+	assert.equal(nativeWorkerOwnsParkedStage(journal.db, { ...independent, challenge: randomUUID() }, true), false);
+	waits.recordVerifiedReply(independent);
+	journal.db.prepare("UPDATE intake SET localHold=0 WHERE issue=1").run();
+	assert.equal(waits.resume(independent), false);
+	journal.db.prepare("UPDATE intake SET localHold=1 WHERE issue=1").run();
+	assert.equal(waits.resume(independent), true);
+	assert.equal(waits.resume(independent), false);
+	waits.finishEffect(independent);
+	journal.suspendForAdvice(independent.delivery, {id: randomUUID(), digest: "f".repeat(64),
+		submittedAt: Date.now(), head: independent.revision, approval: independent.approvalDigest, files: [...independent.files]});
+	assert.equal(journal.resumeAdvice(independent.delivery), undefined);
+	assert.equal(journal.resumeAdvice(independent.delivery, false, true)?.delivery, independent.delivery);
+	assert.equal(journal.resumeAdvice(independent.delivery, false, true), undefined);
+});

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -17,6 +17,7 @@ import { configuredTopics, topicKey } from "../src/topics.js";
 import { Journal, type Topic } from "../src/intake-journal.js";
 import { envelope } from "../src/leo-intake.js";
 import { webhook } from "../src/webhook.js";
+import { prepareDecisions } from "../src/material-decision.js";
 
 const topic: Topic = {
 	repoId: 123,
@@ -1014,4 +1015,148 @@ test("detect a current native model refusal without replaying it or blaming anot
 	assert.equal(await stageRefused(path, "lead", at), true);
 	assert.equal(await stageRefused(path, "other", at), false);
 	assert.equal(await stageRefused(path, "lead", at + 1), false);
+});
+
+test("signed decision webhooks requeue only verified current replies and deduplicate comment identity", async (t) => {
+	const state = await mkdtemp(join(tmpdir(), "jam-decision-webhook-"));
+	const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const key = join(state, "fixture.pem");
+	await writeFile(key, privateKey.export({ type: "pkcs8", format: "pem" }), {
+		mode: 0o600,
+	});
+	const env = { JAM_GITHUB_APP_ID: "1", JAM_GITHUB_APP_KEY_FILE: key };
+	const previous = Object.entries(env).map(
+		([name]) => [name, process.env[name]] as const,
+	);
+	Object.assign(process.env, env);
+	const journal = new Journal(":memory:");
+	journal.start(topic);
+	journal.enqueue({ ...event, action: "task" });
+	journal.db.exec(
+		"UPDATE intake SET state='received',workerState='waiting-decision'",
+	);
+	prepareDecisions(journal.db);
+	const digest = "a".repeat(64),
+		historical = "b".repeat(64);
+	journal.db
+		.prepare("INSERT INTO material_decisions(issue,digest) VALUES(1,?),(1,?)")
+		.run(digest, historical);
+	const secret = randomUUID();
+	const server = webhook(
+		new Map([
+			[topicKey(topic.installation, topic.repoId), { topic, state, journal }],
+		]),
+		secret,
+	);
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(async () => {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		journal.db.close();
+		for (const [name, value] of previous) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		await rm(state, { recursive: true, force: true });
+	});
+	const transportFetch = globalThis.fetch;
+	const endpoint =
+		"http://127.0.0.1:" + (server.address() as AddressInfo).port + "/github";
+	const actor = { id: 10, login: "owner", type: "User" };
+	const issueUrl = "https://api.github.com/repos/owner/test/issues/1";
+	const body = "Approve JAM-Bot decision " + digest + ".";
+	let permission = "write",
+		canonicalIssue = issueUrl,
+		githubReads = 0;
+	t.mock.method(globalThis, "fetch", async (raw: string) => {
+		githubReads++;
+		const path = new URL(raw).pathname;
+		if (path === "/app/installations/45/access_tokens")
+			return Response.json({ token: "test-installation" });
+		if (path === "/repos/owner/test")
+			return Response.json({ id: topic.repoId, owner: actor });
+		if (path === "/repos/owner/test/issues/comments/17")
+			return Response.json({
+				id: 17,
+				body,
+				user: actor,
+				issue_url: canonicalIssue,
+			});
+		assert.equal(path, "/repos/owner/test/collaborators/owner/permission");
+		return Response.json({ role_name: permission, user: actor });
+	});
+	const payload = {
+		action: "created",
+		repository: { id: topic.repoId, full_name: topic.repository },
+		installation: { id: topic.installation },
+		sender: actor,
+		issue: { number: 1 },
+		comment: { id: 17, body, user: actor },
+	};
+	const post = async (value = payload, signature: string = secret) => {
+		const input = JSON.stringify(value);
+		const response = await transportFetch(endpoint, {
+			method: "POST",
+			body: input,
+			headers: {
+				"x-github-event": "issue_comment",
+				"x-github-delivery": randomUUID(),
+				"x-hub-signature-256":
+					"sha256=" +
+					createHmac("sha256", signature).update(input).digest("hex"),
+			},
+		});
+		return response.status;
+	};
+	const worker = () =>
+		journal.db.prepare("SELECT workerState FROM intake WHERE issue=1").get()
+			?.workerState;
+	assert.equal(await post(), 204);
+	assert.equal(githubReads, 0);
+	assert.equal(worker(), "waiting-decision");
+	journal.db
+		.prepare("INSERT INTO material_decision_current VALUES(1,?)")
+		.run(digest);
+	assert.equal(await post(payload, "wrong signature"), 403);
+	assert.equal(
+		await post({
+			...payload,
+			comment: {
+				...payload.comment,
+				body: "Approve JAM-Bot decision " + historical + ".",
+			},
+		}),
+		204,
+	);
+	assert.equal(
+		await post({
+			...payload,
+			comment: { ...payload.comment, user: { ...actor, id: 11 } },
+		}),
+		204,
+	);
+	assert.equal(githubReads, 0);
+	assert.equal(await post(), 204);
+	assert.equal(worker(), "waiting-decision");
+	permission = "admin";
+	canonicalIssue = issueUrl.replace(/1$/, "2");
+	assert.equal(await post(), 204);
+	assert.equal(worker(), "waiting-decision");
+	canonicalIssue = issueUrl;
+	assert.equal(await post(), 204);
+	assert.equal(worker(), "pending");
+	const after = githubReads;
+	journal.db.exec("UPDATE intake SET workerState='waiting-decision'");
+	assert.equal(await post(), 204);
+	assert.equal(githubReads, after);
+	assert.equal(worker(), "waiting-decision");
+	assert.deepEqual(
+		{
+			...journal.db
+				.prepare(
+					"SELECT digest,comment,actor,choice FROM material_decision_wakes",
+				)
+				.get(),
+		},
+		{ digest, comment: 17, actor: 10, choice: "Approve" },
+	);
 });

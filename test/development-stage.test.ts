@@ -35,6 +35,10 @@ test("a Development step recovers its original input and snapshot despite change
 	);
 	assert.deepEqual(second, first);
 	assert.equal(calls, 1);
+	const assignment = await pinDevelopmentStage(state,1,"assignment","manager-assignment","approval","Original assignment",create);
+	assert.deepEqual(await pinDevelopmentStage(state,1,"assignment","manager-assignment","approval","Changed excerpts",create),assignment);
+	assert.equal(calls,2);
+	await assert.rejects(pinDevelopmentStage(state,1,"assignment","other","approval","Unscoped stage",create),/Invalid Development stage identity/);
 	await assert.rejects(
 		pinDevelopmentStage(
 			state,
@@ -47,4 +51,13 @@ test("a Development step recovers its original input and snapshot despite change
 		),
 		/approval changed/,
 	);
+
+	const reviewed = "c".repeat(64);
+	const final = await pinDevelopmentStage(state,1,"architect","final","approval","Reviewed design",create,undefined,reviewed);
+	assert.equal(final.adviserDigest,reviewed);
+	assert.match(final.input,new RegExp(reviewed));
+	assert.deepEqual(await pinDevelopmentStage(state,1,"architect","final","approval","Changed excerpts",create,undefined,reviewed),final);
+	await assert.rejects(pinDevelopmentStage(state,1,"architect","final","approval","Same design",create,undefined,"d".repeat(64)),/adviser evidence changed/);
+	await assert.rejects(pinDevelopmentStage(state,1,"architect","final","approval","Same design",create),/adviser evidence changed/);
+	assert.deepEqual(await pinDevelopmentStage(state,1,"architect","draft","approval","Changed excerpts",create,undefined,reviewed),first);
 });

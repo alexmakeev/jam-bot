@@ -1,3 +1,5 @@
+import { PrivateTunnelConnectionError } from "./shared-app-peer-http.js";
+import { nativeVerdictDigest } from "./native-verdict.js";
 import { fingerprint, recordProgress } from "./work-progress.js";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -42,9 +44,11 @@ interface Checkpoint {
 	revision: string;
 	role: ReviewRole;
 	input: string;
+	verdictSubject?: string;
 	attempts: Attempt[];
 	receipt?: Receipt;
 	failure?: string;
+	connectionFailure?: { code: PrivateTunnelConnectionError["code"]; reusedSocket: boolean };
 }
 export interface MandatoryReview extends RoleStage {
 	role: ReviewRole;
@@ -154,9 +158,10 @@ export async function mandatoryReview(
 	escalate: (reason: string) => Promise<void>,
 	deps: {
 		run: typeof runRoleStage;
-		observe: typeof observe;
+		observe: (job: Parameters<typeof observe>[0], attempt: Parameters<typeof observe>[1]) => Promise<import("./role-harness.js").RoleObservation>;
 		pause: () => Promise<void>;
 		graceMs: number;
+		verifyOriginal?: boolean;
 	} = {
 		run: runRoleStage,
 		observe,
@@ -197,10 +202,12 @@ export async function mandatoryReview(
 		issues: job.issues,
 		role: job.role,
 		input: job.input,
+		verdictSubject: job.nativeVerdict && nativeVerdictDigest(job.nativeVerdict),
 		attempts: [],
 	};
-	if (saved.session !== job.session)
-		throw Error("Mandatory review lead identity changed");
+	if (saved.session !== job.session || saved.verdictSubject !== (job.nativeVerdict && nativeVerdictDigest(job.nativeVerdict)) ||
+		(job.nativeVerdict && saved.input !== job.input))
+		throw Error("Mandatory review differs from its original identity or subject");
 	const checkpoint = saved;
 	const stop = async (reason: string): Promise<never> => {
 		checkpoint.failure = reason;
@@ -225,9 +232,17 @@ export async function mandatoryReview(
 		const attempt = checkpoint.attempts.at(-1);
 		if (!attempt)
 			return stop("The mandatory review receipt has no producing attempt");
-		if (await roleRefused(job, attempt)) return stop(refusal);
-		const blocker = reportedRuntimeBlocker(job.role, receipt.output);
+		if (deps.verifyOriginal) {
+			let verified: Awaited<ReturnType<typeof deps.observe>>;
+			try { verified = await deps.observe(job,attempt); }
+			catch { return stop("The original mandatory reviewer outcome requires reconciliation"); }
+			if (verified.refused) return stop(refusal);
+			if (!isDeepStrictEqual(verified.receipt,receipt))
+				return stop("The mandatory reviewer result differs from its original dispatch");
+		} else if (await roleRefused(job, attempt)) return stop(refusal);
+		const blocker = reportedRuntimeBlocker(job.role, receipt.output, receipt.outcome);
 		if (blocker) return stop(blocker.message);
+		if (receipt.outcome?.kind === "decision") return stop("Mandatory review requires a material decision");
 		attempt.completedAt ??= Date.now();
 		const workspaceEvidence =
 			job.workspaceManifest && !receipt.workspaceEvidence
@@ -253,8 +268,12 @@ export async function mandatoryReview(
 						receipt.developer,
 					).catch(() => undefined)
 				: receipt.workspaceEvidence;
+		if (job.nativeVerdict && (!receipt.nativeProof ||
+			nativeVerdictDigest(receipt.nativeProof.subject) !== checkpoint.verdictSubject ||
+			receipt.nativeProof.attempt !== attempt.challenge))
+			return stop("Mandatory review lacks the original durable verdict");
 		if (
-			attempt.nativeDeferred &&
+			(attempt.nativeDeferred || job.nativeVerdict) &&
 			job.workspaceManifest &&
 			(!workspaceEvidence?.sourceRead ||
 				!workspaceEvidence.specificationIndexRead)
@@ -305,10 +324,11 @@ export async function mandatoryReview(
 	for (;;) {
 		job.signal.throwIfAborted();
 		const last = saved.attempts.at(-1);
+		let originalUnstarted = false;
 		if (last) {
 			const until = Date.now() + deps.graceMs;
 			for (;;) {
-				let observation: Awaited<ReturnType<typeof observe>>;
+				let observation: import("./role-harness.js").RoleObservation;
 				try {
 					observation = await deps.observe(job, last);
 				} catch (error) {
@@ -325,18 +345,24 @@ export async function mandatoryReview(
 				if (observation.receipt) return done(observation.receipt);
 				if (last.nativeDeferred)
 					throw new NativeRoleDeferred(last.nativeDeferred);
-				if (!observation.live) break;
+				if (!observation.live) {
+					originalUnstarted = observation.unstarted === true;
+					break;
+				}
 				if (Date.now() >= until) return stop(uncertain);
 				await deps.pause();
 			}
 		}
-		if (saved.attempts.length >= 2) return stop(unavailable);
-		const attempt = {
+		if (saved.attempts.length >= 2 || job.nativeVerdict && last && !originalUnstarted)
+			return stop(unavailable);
+		const attempt = job.nativeVerdict && last ? last : {
 			challenge: randomUUID(),
 			startedAt: Date.now(),
 		} as Attempt;
-		saved.attempts.push(attempt);
-		await atomicJson(path, saved);
+		if (attempt !== last) {
+			saved.attempts.push(attempt);
+			await atomicJson(path, saved);
+		}
 		if (saved.attempts.length > 1)
 			for (const issue of job.issues)
 				recordProgress(
@@ -376,8 +402,12 @@ export async function mandatoryReview(
 				throw error;
 			}
 			const message = error instanceof Error ? error.message : "";
+			if (error instanceof PrivateTunnelConnectionError) {
+				checkpoint.connectionFailure = { code: error.code, reusedSocket: error.reusedSocket };
+				return stop("The mandatory review could not verify GitHub App authority over the private connection");
+			}
 			if (error instanceof RoleStageFailure) return stop(error.message);
-			if (/refused this stage/.test(message)) return stop(refusal);
+			if (/refused this stage|^Native (?:lead|member) refused/.test(message)) return stop(refusal);
 			if (/declined or interrupted/.test(message))
 				return stop("The harness declined or interrupted the mandatory review");
 			if (

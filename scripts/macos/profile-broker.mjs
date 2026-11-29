@@ -7,11 +7,11 @@ import {consultantWorkspace} from './consultant-workspace.mjs';
 import {recoverValidation} from './validation-recovery.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {calculatorRepo,queueCalculator,reconcileCalculator,sandboxRepo,queueSandbox,reconcileSandbox} from './calculator-deployment.mjs';
-import {developmentRecipe,projectRecipes,testCandidate} from './profile-recipes.mjs';
+import {allowsCohortRequest,developmentRecipe,developmentRecipePredecessor,projectRecipes,scopedIssueCohort,testCandidate} from './profile-recipes.mjs';
 import { brokerFiles } from './runtime/broker-approval.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, readFile, readdir, realpath, lstat, rename, rm, writeFile, mkdtemp, copyFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, lstat, rename, rm, rmdir, writeFile, mkdtemp, copyFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -20,18 +20,72 @@ const run = promisify(execFile);
 const root = await realpath(process.argv[2]);
 const config = JSON.parse(await readFile(process.argv[3], 'utf8'));
 const projects = projectRecipes(config);
+const scopedPublisher = config.scopedPublisher;
+const scopedProject = scopedPublisher && projects[scopedPublisher.scope?.repo];
+let cohort;
+for (const project of Object.values(projects)) {
+  const enrolled = scopedIssueCohort(project, project === scopedProject);
+  if (enrolled) cohort = enrolled;
+}
+if (scopedPublisher && (!scopedPublisher.appCredential || Object.keys(projects).length !== 1 || !scopedProject ||
+  scopedProject.releaseProfile?.repoId !== scopedPublisher.scope?.repoId ||
+  (!cohort && (!Number.isSafeInteger(scopedProject.controlledIssue) || scopedProject.controlledIssue < 1)) ||
+  scopedProject.autoDeployCalculator || scopedProject.autoDeploySum ||
+  Object.keys(config.profileReaders ?? {}).length))
+  throw Error('Invalid scoped publisher project');
+const scopedTransport = scopedPublisher
+  ? await (await import('../ci-onboarding/publisher-transport.mjs')).openCiPublisher(scopedPublisher)
+  : undefined;
+const ownRepository = 'alexmakeev/jam-bot';
+const ownProject = projects[ownRepository];
+const transitionPath = ownProject?.ownPilotTransitionFile;
+let transition;
+if (transitionPath) {
+  if (await realpath(transitionPath) !== transitionPath) throw Error('Invalid own pilot control path');
+  const info = await lstat(transitionPath);
+  if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o022) ||
+      ![0, process.getuid?.()].includes(info.uid)) throw Error('Unsafe own pilot control file');
+  transition = JSON.parse(await readFile(transitionPath, 'utf8'));
+  const hex = /^[a-f0-9]{64}$/;
+  if (transition.version !== 1 || transition.repository !== ownRepository || transition.repoId !== 1456661011 ||
+      transition.installation !== 181780749 || transition.predecessor !== 2 ||
+      !Number.isSafeInteger(transition.successor) || transition.successor <= 2 ||
+      !Number.isSafeInteger(transition.issueId) || transition.issueId <= 0 ||
+      transition.successor !== ownProject.controlledIssue ||
+      developmentRecipe(ownProject, transition.successor, false)?.identity !== transition.recipeIdentity ||
+      !hex.test(transition.authorization) || !hex.test(transition.proof))
+    throw Error('Own pilot transition differs from the broker pin');
+}
+if (ownProject?.recipe === 'typescript-compiled' && ownProject.controlledIssue !== 2 && !transition)
+  throw Error('A successor broker requires a committed own pilot transition');
+
+const ownRequestAllowed = req => {
+  if (!transition || req.repo !== ownRepository) return true;
+  if (req.action === 'seed')
+    return req.issue === transition.successor || req.scope === 'issue:' + transition.successor;
+  if (req.action === 'project-profile') return req.issue === undefined || req.issue === transition.successor;
+  return Array.isArray(req.cards) && req.cards.length === 1 && req.cards[0].issue === transition.successor;
+};
+if (process.argv[4] === 'check-own-pilot') {
+  if (!transition) throw Error('Missing own pilot succession control');
+  console.log(JSON.stringify(transition));
+  process.exit(0);
+}
+const retired=Object.entries(config.retiredRepositories??{});
+if(retired.some(([name,id])=>!/^[\w.-]+\/[\w.-]+$/.test(name)||!Number.isSafeInteger(id)||id<1))throw Error('Invalid retired broker scope');
+const retiredRequest=req=>retired.some(([name,id])=>name.toLowerCase()===String(req.repo).toLowerCase()||req.repoId===id);
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
-const git = async (cwd,args) => (await run('git',['-c','core.hooksPath=/dev/null','-c','credential.helper=','-c','credential.helper=!gh auth git-credential',...args],
-  {cwd,timeout:60000,maxBuffer:2**20,env:{...process.env,GIT_TERMINAL_PROMPT:'0'}})).stdout.trimEnd();
-const gh = async path => JSON.parse((await run('gh',['api',path],{timeout:30000,maxBuffer:2**20})).stdout);
-const prApi=async(path,method='GET',body)=>{
+const git = scopedTransport?.git ?? (async (cwd,args) => (await run('git',['-c','core.hooksPath=/dev/null','-c','credential.helper=','-c','credential.helper=!gh auth git-credential',...args],
+  {cwd,timeout:60000,maxBuffer:2**20,env:{...process.env,GIT_TERMINAL_PROMPT:'0'}})).stdout.trimEnd());
+const gh = scopedTransport?.api ?? (async path => JSON.parse((await run('gh',['api',path],{timeout:30000,maxBuffer:2**20})).stdout));
+const prApi=scopedTransport?.api ?? (async(path,method='GET',body)=>{
   const output=await new Promise((resolve,reject)=>{
     const child=execFile('gh',['api',path,'--method',method,...(body?['--input','-']:[])],{timeout:30000,maxBuffer:2**20},(error,stdout)=>error?reject(error):resolve(stdout));
     child.stdin.on('error',()=>{});
     child.stdin.end(body?JSON.stringify(body):undefined);
   });
   return JSON.parse(output);
-};
+});
 
 async function revoked(repo){
   try{await lstat(join(root,'revoked',repo.toLowerCase()));return true;}catch(error){if(error.code==='ENOENT')return false;throw error;}
@@ -51,6 +105,8 @@ async function authorizedFiles(req){
       throw Error('Trusted Development recipe differs from the approved specification contract');
     const base='repos/'+req.repo;
     const issue=await gh(base+'/issues/'+card.issue);
+    if (cohort && cohort.get(card.issue) !== issue.id) throw Error('Scoped cohort issue identity changed');
+    if(transition && req.repo===ownRepository && issue.id!==transition.issueId)throw Error('Own pilot issue identity changed');
     const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'));
     for(const path of paths)allowed.add(path);
   }
@@ -66,6 +122,10 @@ function requiresLiveAcceptance(req){
 async function execute(dir) {
   await regular(join(dir,'request.json'),3*1024*1024);
   const req=JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
+  if(retiredRequest(req))throw Error('Repository is retired on this publisher');
+  if (scopedPublisher && req.repo !== scopedPublisher.scope.repo) throw Error('Request is outside the scoped publisher project');
+  if(!ownRequestAllowed(req))throw Error('Request outside the committed own pilot');
+  if (!allowsCohortRequest(cohort, req)) throw Error('Request is outside the scoped publisher cohort');
   if (!/^[\w.-]+\/[\w.-]+$/.test(req.repo)) throw Error('Repository outside publisher scope');
   if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
   if(req.action==='project-profile'){
@@ -76,8 +136,12 @@ async function execute(dir) {
     const source=await readProjectSource(req.repo,req.repoId,policy?.profileRef,gh);
     if(req.issue===undefined)return source;
     if(!Number.isSafeInteger(req.issue)||req.issue<1)throw Error('Invalid recipe subject');
-    const gate=developmentRecipe(projects[req.repo],req.issue,requiresLiveAcceptance({...req,cards:[{issue:req.issue}]}));
-    return gate?{...source,developmentRecipe:gate}:source;
+    const deployed=requiresLiveAcceptance({...req,cards:[{issue:req.issue}]});
+    const gate=developmentRecipe(projects[req.repo],req.issue,deployed);
+    const predecessor=req.includeDevelopmentPredecessor===true
+      ? developmentRecipePredecessor(projects[req.repo],req.issue,deployed)
+      : undefined;
+    return {...source,...(gate?{developmentRecipe:gate}:{}),...(predecessor?{developmentRecipePredecessor:predecessor}:{})};
   }
   if (!Object.hasOwn(projects,req.repo)) throw Error('Repository outside publisher scope');
   if(req.action==='publication-status'){
@@ -124,7 +188,7 @@ async function execute(dir) {
     await git(temp,['remote','add','origin',url]);
     const remote=await git(temp,['ls-remote','origin','refs/heads/dev']);
     const dev=remote.split(/\s+/)[0] || '';
-    if(projects[req.repo].controlledIssue!==undefined && !sha(dev))throw Error('Own-repository pilot requires an existing dev ref');
+    if((cohort || projects[req.repo].controlledIssue!==undefined) && !sha(dev))throw Error('Own-repository pilot requires an existing dev ref');
     if (req.action==='seed') {
       const source=dev?'dev':(await gh('repos/'+req.repo)).default_branch;
       await git(temp,['fetch','--no-tags','origin','refs/heads/'+source+':refs/heads/seed']);
@@ -153,8 +217,10 @@ async function execute(dir) {
       sha:req.sha,base:req.base,name:'jam-check-'+basename(dir),approvedIssues:req.cards.map(card=>card.issue)});
     if(req.action==='publish') {
       await authorizedFiles(req);
-      await queueCalculator(projects[req.repo],req);
-      await queueSandbox(projects[req.repo],req);
+      if (!scopedTransport) {
+        await queueCalculator(projects[req.repo],req);
+        await queueSandbox(projects[req.repo],req);
+      }
       if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
       const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi});
       await git(temp,['push','--force-with-lease=refs/heads/dev:'+req.expected,'origin',req.sha+':refs/heads/dev']);
@@ -180,6 +246,8 @@ async function recoverClaim(dir,id){
   try{await regular(claimed,3*1024*1024);}catch(e){if(e.code==='ENOENT')return;throw e;}
   const req=JSON.parse(await readFile(claimed,'utf8'));
   if(req.brokerRequestId!==id)return;
+  if (retiredRequest(req) || (scopedPublisher && req.repo !== scopedPublisher.scope.repo) ||
+      !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req)) return storeUncertain(dir);
   const staged=join(dir,'answer.tmp');
   const pending=await readFile(staged,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;});
   if(pending){
@@ -199,6 +267,7 @@ async function recoverClaim(dir,id){
     }catch(error){if(/ownership|budget exhausted/.test(error.message))return storeUncertain(dir);throw error;}
   }
   if(req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)){
+    if (cohort) await authorizedFiles(req);
     const current=await gh('repos/'+req.repo+'/git/ref/heads/dev');
     if(current.object?.sha===req.sha){
       const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base=dev&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
@@ -217,6 +286,9 @@ async function storeUncertain(dir){
 }
 
 await mkdir(root,{recursive:true});
+const owner = ownProject?.recipe === 'typescript-compiled' ? join(root,'.own-pilot-owner') : undefined;
+if (owner) await mkdir(owner,{mode:0o700});
+try {
 const consultations=new Set(),running=new Set();
 do {
   for(const id of await readdir(root)){
@@ -240,7 +312,10 @@ do {
       consultations.add(active);
     }else await reply(dir);
   }
-  if(!await revoked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
-  if(!await revoked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
+  if(!scopedTransport&&!retiredRequest({repo:calculatorRepo})&&!await revoked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
+  if(!scopedTransport&&!retiredRequest({repo:sandboxRepo})&&!await revoked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
   if(consultations.size)await Promise.race([...consultations,delay(1000)]);
 }while(consultations.size);
+} finally {
+  if (owner) await rmdir(owner);
+}

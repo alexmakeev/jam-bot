@@ -1,0 +1,185 @@
+import { FileExportValidationError } from "./role-files.js";
+import { isDeepStrictEqual } from "node:util";
+import {encodeFileOutput,fileOutputTool} from "./structured-file-output.js";
+import {encodeStageReport, stageReportProtocol, stageReportValue, type StructuredStageReport, type StructuredOutputProtocol} from "./structured-stage-report.js";
+export type StructuredFailure = "refusal" | "authentication" | "protocol";
+
+type Fields = Record<string, unknown>;
+
+function fields(value: unknown): Fields {
+	return value && typeof value === "object" && !Array.isArray(value) ? value as Fields : {};
+}
+
+export function structuredProviderFailure(row: Fields): "refusal" | "authentication" | undefined {
+	const message = fields(row.message);
+	const stream = fields(row.event);
+	const error = row.error ?? message.error ?? row.startup_failure_reason;
+	if (
+		row.stop_reason === "refusal" ||
+		message.stop_reason === "refusal" ||
+		(row.type === "stream_event" && fields(stream.delta).stop_reason === "refusal") ||
+		(row.type === "system" && ["model_refusal_fallback", "model_refusal_no_fallback"].includes(String(row.subtype)))
+	) return "refusal";
+
+	if ([401, 403].includes(Number(row.api_error_status ?? row.error_status)) ||
+		error === "authentication_failed" || error === "authentication_error")
+		return "authentication";
+}
+
+export class StructuredTurnError extends Error {
+	constructor(readonly category: StructuredFailure, readonly detail?: string) {
+		super({
+			refusal: "Original structured role invocation refused",
+			authentication: "Structured role authentication_failed",
+			protocol: "Original structured role turn requires reconciliation",
+		}[category]);
+	}
+}
+
+export interface StructuredOrigin {
+	session: string;
+	input: string;
+	model: string;
+	output?: StructuredOutputProtocol;
+	originalTurn?: true;
+	exclusiveInput?: true;
+}
+
+export class StructuredTurn {
+	private assistantSeen = false;
+	private response?: {id:string; anchored:boolean};
+	private commandAnchored = false;
+	private outputUse?: Fields;
+	private done = false;
+	private failure?: StructuredTurnError;
+	report?: StructuredStageReport;
+
+	constructor(readonly original: StructuredOrigin, private readonly responseIds = new Set<string>()) {}
+
+	requireToolOrigin(row: Fields) {
+		if (!this.original.originalTurn || row.type !== "assistant" || row.parent_tool_use_id) return;
+		const contents = fields(row.message).content;
+		if (!Array.isArray(contents) || !contents.some(block => fields(block).type === "tool_use")) return;
+		const message = fields(row.message);
+		const terminalCandidate = this.original.output && contents.length === 1 &&
+			fields(contents[0]).name === fileOutputTool &&
+			row.user_message_uuid === undefined && row.user_message_uuids === undefined;
+		if (row.session_id !== this.original.session || message.model !== this.original.model ||
+			(typeof message.id === "string" && this.responseIds.has(message.id) && this.response?.id !== message.id) ||
+			(!this.correlated(row) && !this.responseSibling(row) && !terminalCandidate))
+			this.reject("protocol", "tool-original-input");
+	}
+
+	receive(value: unknown): string | undefined {
+		if (this.failure) throw this.failure;
+		const row = fields(value);
+		const message = fields(row.message);
+		const stream = fields(row.event);
+		if (this.done || row.session_id !== this.original.session)
+			this.reject("protocol", "frame-session");
+		const error = row.error ?? message.error ?? row.startup_failure_reason;
+		const providerFailure = structuredProviderFailure(row);
+		if (providerFailure) this.reject(providerFailure);
+		if (row.type === "stream_event") {
+			if (row.parent_tool_use_id ||
+				(stream.type === "message_start" && fields(stream.message).model !== this.original.model) ||
+				(row.user_message_uuids !== undefined && !this.correlated(row)))
+				this.reject("protocol", "stream-model-or-input");
+			if (this.original.originalTurn) this.trackResponse(row, stream);
+			return;
+		}
+		if (row.type === "assistant") {
+			this.requireToolOrigin(row);
+			if (row.parent_tool_use_id || message.model !== this.original.model || error)
+				this.reject("protocol", "assistant-model-or-parent");
+			if (row.user_message_uuids !== undefined && !this.correlated(row))
+				this.reject("protocol", "assistant-input");
+			if (this.response && message.id === this.response.id && this.correlated(row)) {
+				this.response.anchored = true;
+				this.commandAnchored = true;
+			}
+			if (this.original.output && Array.isArray(message.content)) {
+        for (const item of message.content) {
+          const block=fields(item);
+          if (block.type!=="tool_use" || block.name!==fileOutputTool) continue;
+          if (this.outputUse || typeof block.id!=="string" ||
+              (row.user_message_uuid!==undefined && row.user_message_uuid!==this.original.input))
+            this.reject("protocol","artifact-tool");
+          this.outputUse=fields(block.input);
+        }
+      }
+      this.assistantSeen = true;
+			return;
+		}
+		if (row.type !== "result") return;
+		if (
+			!this.assistantSeen ||
+			!this.correlated(row) ||
+			row.resume_reason ||
+			row.subtype !== "success" ||
+			row.is_error !== false ||
+			row.stop_reason !== (this.original.output ? "tool_use" : "end_turn") ||
+			row.terminal_reason !== "completed" ||
+			!(typeof row.num_turns === "number" && row.num_turns > 0) ||
+			row.api_error_status != null ||
+			row.queued_turn_count !== 0 ||
+			Object.keys(fields(row.modelUsage)).join() !== this.original.model ||
+			!Array.isArray(row.permission_denials) ||
+			row.permission_denials.length !== 0 ||
+			(!this.original.output && (!(typeof row.result === "string" && row.result.trim()) || Buffer.byteLength(row.result) > 262144))
+		)
+			this.reject("protocol", !this.assistantSeen ? "result-without-assistant" : !this.correlated(row) ? "result-input" : Object.keys(fields(row.modelUsage)).join() !== this.original.model ? "result-model-usage" : "result-status");
+		this.done = true;
+		if (!this.original.output) return String(row.result);
+    if (!this.outputUse || !isDeepStrictEqual(this.outputUse,row.structured_output))
+      this.reject("protocol","artifact-identity");
+    let artifact = row.structured_output;
+    try {
+      if (this.original.output === stageReportProtocol) {
+				artifact = stageReportValue(artifact);
+				this.report = encodeStageReport(artifact);
+				return this.report.output;
+			}
+			return encodeFileOutput(row.structured_output);
+    } catch (error) {
+      if (error instanceof FileExportValidationError)
+        throw new FileExportValidationError(error.message, JSON.stringify(artifact));
+      this.reject("protocol","artifact-shape");
+    }
+	}
+
+	private responseSibling(row: Fields) {
+		return this.response?.anchored && fields(row.message).id === this.response.id &&
+			row.user_message_uuid === undefined && row.user_message_uuids === undefined;
+	}
+
+	private trackResponse(row: Fields, stream: Fields) {
+		if (stream.type === "message_start") {
+			this.response = undefined;
+			const id = fields(stream.message).id;
+			const exclusiveSibling = this.original.exclusiveInput && this.commandAnchored &&
+				row.user_message_uuid === undefined && row.user_message_uuids === undefined;
+			if (typeof id !== "string" || !id || id !== row.api_message_id || (!this.correlated(row) && !exclusiveSibling)) return;
+			if (this.responseIds.has(id) || this.responseIds.size >= 100_000)
+				this.reject("protocol", "response-identity-reused");
+			this.responseIds.add(id);
+			this.response = {id, anchored:Boolean(exclusiveSibling)};
+		}
+		if (stream.type === "message_stop" && this.response) {
+			if (row.api_message_id !== this.response.id) this.reject("protocol","response-stop-identity");
+			this.response = undefined;
+		}
+	}
+
+	private reject(category: StructuredFailure, detail?: string): never {
+		this.failure = new StructuredTurnError(category, detail);
+		throw this.failure;
+	}
+
+	private correlated(row: Fields) {
+		return row.user_message_uuid === this.original.input &&
+			Array.isArray(row.user_message_uuids) &&
+			row.user_message_uuids.length === 1 &&
+			row.user_message_uuids[0] === this.original.input;
+	}
+}

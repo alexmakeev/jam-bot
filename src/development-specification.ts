@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import MarkdownIt from "markdown-it";
 import { z } from "zod";
 import { claimJson, readJson } from "./storage.js";
 import type { TaskApproval } from "./task-approval.js";
@@ -43,6 +45,7 @@ const recipeSchema = z
 		issue: z.int().positive(),
 		recipe: z.enum(["node-strip", "typescript-build", "typescript-compiled"]),
 		identity: hash,
+		publicationScope: z.literal("dev-only").optional(),
 		checks: z.array(check).min(4).max(12),
 	})
 	.refine(
@@ -50,6 +53,15 @@ const recipeSchema = z
 			new Set(value.checks).size === value.checks.length &&
 			required.every((item) => value.checks.includes(item)),
 		"Missing or repeated recipe checks",
+	)
+	.refine(
+		(value) =>
+			!value.publicationScope ||
+			(value.recipe === "typescript-compiled" &&
+				value.checks.every((id) =>
+					required.some((requiredId) => requiredId === id),
+				)),
+		"Dev-only publication scope conflicts with recipe checks",
 	);
 const contractSchema = z.strictObject({
 	version: z.literal(1),
@@ -112,15 +124,87 @@ const optional = <T>(path: string) =>
 	});
 const contractPath = (folder: string) =>
 	join(folder, "architecture-contract.json");
-export async function savedDevelopmentContract(folder: string) {
+export async function originalDevelopmentContract(folder: string) {
 	const saved = await optional<unknown>(contractPath(folder));
 	return saved === undefined ? undefined : contractSchema.parse(saved);
 }
+
+const recoveryContractPath = (folder: string) =>
+	join(folder, "architecture-contract-recovery.json");
+
+const recoverySchema = z.strictObject({
+	original: hash,
+	authorization: hash,
+	receipt: hash,
+	contract: contractSchema,
+});
+
+async function recoveredContract(
+	folder: string,
+	original: DevelopmentContract | undefined,
+) {
+	const value = await optional<unknown>(recoveryContractPath(folder));
+	if (value === undefined) return;
+	const recovery = recoverySchema.parse(value);
+	if (
+		!original ||
+		recovery.original !== digest(JSON.stringify(original)) ||
+		recovery.receipt !==
+			digest(await readFile(join(folder, recoveredArchitectureReceipt), "utf8"))
+	)
+		throw Error(
+			"Recovered specification differs from the original contract or supplemental receipt",
+		);
+	return recovery;
+}
+
+export async function savedDevelopmentContract(folder: string) {
+	const original = await originalDevelopmentContract(folder);
+	return (await recoveredContract(folder, original))?.contract ?? original;
+}
+
+export async function hasAppliedDevelopmentRecovery(
+	folder: string,
+	digest: string,
+) {
+	const recovery = await recoveredContract(
+		folder,
+		await originalDevelopmentContract(folder),
+	);
+	if (recovery && recovery.authorization !== digest)
+		throw Error("Recovered specification authorization changed");
+	return !!recovery;
+}
+
+export async function pinDevelopmentRecovery(
+	folder: string,
+	original: DevelopmentContract,
+	contract: DevelopmentContract,
+	authorization: string,
+) {
+	const value = recoverySchema.parse({
+		original: digest(JSON.stringify(original)),
+		authorization,
+		receipt: digest(
+			await readFile(join(folder, recoveredArchitectureReceipt), "utf8"),
+		),
+		contract,
+	});
+	const path = recoveryContractPath(folder);
+	if (
+		!(await claimJson(path, value)) &&
+		JSON.stringify(await readJson(path)) !== JSON.stringify(value)
+	)
+		throw Error("Specification recovery contract changed");
+}
+
 export async function pinDevelopmentContract(
 	folder: string,
 	contract: DevelopmentContract,
 ) {
 	if (
+		JSON.stringify(await savedDevelopmentContract(folder)) !==
+			JSON.stringify(contract) &&
 		!(await claimJson(contractPath(folder), contract)) &&
 		JSON.stringify(await savedDevelopmentContract(folder)) !==
 			JSON.stringify(contract)
@@ -131,10 +215,92 @@ export async function pinDevelopmentContract(
 	return contract;
 }
 
-export const proposalInstructions =
+const proposalInstructions =
 	'Return only JSON {"decision":"one sentence under 200 characters","coverage":[{"requirement":"verbatim passage from approved issue title or body","checks":["actual check ID"]}],"notes":["short advisory design rationale or example"],"unsupported":[{"requirement":"verbatim approved passage","reason":"available recipe cannot prove this"}]}. JAM renders the procedure from the configured checks. Keep notes advisory. Never mandate a production stub or author new browser or deployment steps. If the approval explicitly requires unsupported evidence, report it in unsupported. Preserve the approved behavior and file scope.';
 
+const markdown = new MarkdownIt();
+const devOnlyRestriction = "No production deployment or Stable promotion.";
+
+function publicationRestriction(
+	contract: DevelopmentContract,
+	approval: TaskApproval,
+) {
+	if (
+		contract.recipe.publicationScope === "dev-only" &&
+		markdown
+			.parse(approval.body, {})
+			.some(
+				(token) =>
+					token.type === "inline" &&
+					token.level === 1 &&
+					token.content
+						.split(/(?<=[.!?])\s+|\n/)
+						.some((sentence) => sentence.trim() === devOnlyRestriction),
+			)
+	)
+		return devOnlyRestriction;
+}
+
+export function developmentProposalInstructions(
+	contract: DevelopmentContract,
+	approval: TaskApproval,
+) {
+	const restriction = publicationRestriction(contract, approval);
+	return restriction
+		? proposalInstructions +
+				" The trusted Dev-only recipe enforces this approved execution restriction: " +
+				restriction +
+				" Keep the restriction outside coverage and unsupported unless the approved Task separately requests independent evidence of it. Report any such unprovided evidence in unsupported."
+		: proposalInstructions;
+}
+
 export class UnsupportedDevelopmentProof extends Error {}
+
+export function developmentGovernanceAmendment(
+	original: DevelopmentContract,
+	predecessor: DevelopmentContract,
+	successor: DevelopmentContract,
+	approval: TaskApproval,
+	source: string,
+) {
+	if (
+		JSON.stringify(original) !== JSON.stringify(predecessor) ||
+		original.recipe.publicationScope ||
+		original.recipe.identity === successor.recipe.identity ||
+		!publicationRestriction(successor, approval) ||
+		JSON.stringify({
+			...successor,
+			recipe: {
+				...successor.recipe,
+				identity: original.recipe.identity,
+				publicationScope: undefined,
+			},
+		}) !== JSON.stringify(original)
+	)
+		return;
+	const proposal = proposalSchema.parse(JSON.parse(source));
+	if (
+		proposal.unsupported.length !== 1 ||
+		proposal.unsupported[0]?.requirement !== devOnlyRestriction
+	)
+		return;
+	return JSON.stringify({ ...proposal, unsupported: [] });
+}
+
+export function verifiedGovernanceProposal(raw: string, expected: string) {
+	if (JSON.stringify(proposalSchema.parse(JSON.parse(raw))) !== expected)
+		throw Error(
+			"Supplemental architecture changed the approved behavioral evidence",
+		);
+}
+
+export const recoveredArchitectureReceipt = "architect-recovered.json";
+export async function developmentArchitectureReceipt(folder: string) {
+	const recovery = await optional<unknown>(recoveryContractPath(folder));
+	return readJson<ArchitectReceipt>(
+		join(folder, recovery ? recoveredArchitectureReceipt : "architect.json"),
+	);
+}
 
 function literal(value: string) {
 	const length = Math.max(
@@ -152,6 +318,17 @@ export function renderDevelopmentSpecification(
 	if (contract.approval !== digest(JSON.stringify(approval)))
 		throw Error("Specification approval differs from its pinned contract");
 	const proposal = proposalSchema.parse(JSON.parse(raw));
+	const restriction = publicationRestriction(contract, approval);
+	if (
+		restriction &&
+		proposal.coverage.some(
+			({ requirement }) =>
+				requirement.includes(restriction) || restriction.includes(requirement),
+		)
+	)
+		throw Error(
+			"An execution restriction cannot be certified by Development tests",
+		);
 	const approved = (excerpt: string) =>
 		approval.title.includes(excerpt) || approval.body.includes(excerpt);
 	if (
@@ -179,6 +356,7 @@ export function renderDevelopmentSpecification(
 		literal(approval.title + "\n\n" + approval.body),
 		"## Approved file scope",
 		contract.files.map((path) => "- `" + path + "`").join("\n"),
+		...(restriction ? ["## Execution restriction", restriction] : []),
 		"## Required Development checks",
 		contract.recipe.checks
 			.map((id) => "- `" + id + "` " + checks[id])
@@ -259,9 +437,7 @@ export async function prepareDevelopmentSpecification(
 	return output;
 }
 export async function recordedArchitectSpecification(folder: string) {
-	const receipt = await readJson<ArchitectReceipt>(
-		join(folder, "architect.json"),
-	);
+	const receipt = await developmentArchitectureReceipt(folder);
 	const contract = await savedDevelopmentContract(folder);
 	if (!contract) return receipt;
 	const render = await readJson<Render>(renderPath(folder));

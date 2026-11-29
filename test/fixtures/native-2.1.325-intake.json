@@ -1,0 +1,50 @@
+{
+  "observedClient": "Claude Code 2.1.325",
+  "repository": "alexmakeev/jam-bot-sandbox",
+  "receipt": {
+    "issue": 52,
+    "delivery": "495753ba-e87a-11f1-9b8f-7ddb5c05df33",
+    "disposition": "intake_received"
+  },
+  "rows": [
+    {
+      "parentUuid": "0fc86d0a-b4f3-42b0-862c-e003f36a6ce4",
+      "promptId": "4dde6fb9-4b95-4fd3-ba5e-3bb5a1268814",
+      "type": "user",
+      "uuid": "ddef20cc-594f-4731-8084-36c80a20eca2",
+      "timestamp": "2026-11-25T02:45:52.019Z",
+      "cwd": "/var/lib/jam/leo",
+      "sessionId": "d75957f0-8722-4d84-be64-93483d1b0d6b",
+      "message": {
+        "content": "Acknowledge intake metadata for alexmakeev/jam-bot-sandbox. Return exactly {\"issue\":52,\"delivery\":\"495753ba-e87a-11f1-9b8f-7ddb5c05df33\",\"disposition\":\"intake_received\"}. Do not dispatch work or call tools."
+      }
+    },
+    {
+      "parentUuid": "ddef20cc-594f-4731-8084-36c80a20eca2",
+      "type": "assistant",
+      "uuid": "eae42249-da19-4337-9431-5637f8a37a9a",
+      "timestamp": "2026-11-25T02:45:54.160Z",
+      "cwd": "/var/lib/jam/leo",
+      "sessionId": "d75957f0-8722-4d84-be64-93483d1b0d6b",
+      "message": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"issue\":52,\"delivery\":\"495753ba-e87a-11f1-9b8f-7ddb5c05df33\",\"disposition\":\"intake_received\"}"
+          }
+        ],
+        "stop_reason": "end_turn"
+      }
+    },
+    {
+      "parentUuid": "eae42249-da19-4337-9431-5637f8a37a9a",
+      "type": "system",
+      "subtype": "turn_duration",
+      "timestamp": "2026-11-25T02:45:54.201Z",
+      "uuid": "1277dcba-bab7-48e8-b2a6-f6687bcfd933",
+      "isMeta": false,
+      "cwd": "/var/lib/jam/leo",
+      "sessionId": "d75957f0-8722-4d84-be64-93483d1b0d6b"
+    }
+  ]
+}

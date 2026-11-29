@@ -1,3 +1,4 @@
+import { nativeRoleOutcome, reviewPassed } from "./native-role-outcome.js";
 import { join } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { issueClient } from "./github-app.js";
@@ -87,7 +88,7 @@ export async function backfillTimeline(
 		)
 			throw Error("Historical review identity mismatch");
 		if (recorded("consultant-result:" + review.sha)) continue;
-		const decision = /^PASS\b/i.test(review.feedback.trim())
+		const decision = reviewPassed(review.feedback, review.outcome === undefined ? undefined : nativeRoleOutcome.parse(review.outcome))
 			? "PASS"
 			: "a correction request";
 		recordProgress(
@@ -223,7 +224,7 @@ export async function backfillTimeline(
 			if (
 				candidate.sha !== result.dev ||
 				review.backend !== "in-process" ||
-				!/^PASS\b/i.test(review.output.trim())
+				!reviewPassed(review.output, review.outcome === undefined ? undefined : nativeRoleOutcome.parse(review.outcome))
 			)
 				throw Error(
 					"Historical integration evidence does not match publication",

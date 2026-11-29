@@ -62,6 +62,7 @@ export async function reconcileIssueArtifacts(
 	state: string,
 	topic: Topic,
 	issue: number,
+	requireSettled = false,
 ) {
 	const file = join(state, "specifications.sqlite");
 	if (!existsSync(file)) return [];
@@ -69,6 +70,8 @@ export async function reconcileIssueArtifacts(
 	let expected: Expected[];
 	try {
 		db.exec("PRAGMA busy_timeout=5000");
+		if (requireSettled && db.prepare("SELECT 1 FROM publications WHERE issue=? AND receipt IS NULL LIMIT 1").get(issue))
+			throw Error("An original issue publication requires reconciliation before native withdrawal");
 		const rows = db
 			.prepare(
 				"SELECT receipt,stage,digest FROM publications WHERE issue=? AND receipt IS NOT NULL AND (stage='artifact' OR stage LIKE '%-artifact')",

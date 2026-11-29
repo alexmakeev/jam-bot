@@ -171,10 +171,12 @@ test("restart preserves a waiting decision, wakes only the intended issue, inclu
 	const file = join(dir, "state.sqlite");
 	let db = new DatabaseSync(file);
 	db.exec(
-		"CREATE TABLE intake(issue,action,delivery,workerState);INSERT INTO intake VALUES(1,'task','a','running'),(2,'task','b','running')",
+		"CREATE TABLE intake(issue,action,delivery,workerState,state);INSERT INTO intake VALUES(1,'task','a','running','received'),(2,'task','b','running','received')",
 	);
 	prepareDecisions(db);
-	db.exec("INSERT INTO material_decisions(issue,digest) VALUES(1,'x'),(2,'y')");
+	db.exec(
+		"INSERT INTO material_decisions(issue,digest) VALUES(1,'x'),(2,'y'),(1,'old'); INSERT INTO material_decision_current VALUES(1,'x'),(2,'y')",
+	);
 	pauseDecision(db, "a", 1, "x");
 	db.close();
 	db = new DatabaseSync(file);
@@ -182,11 +184,20 @@ test("restart preserves a waiting decision, wakes only the intended issue, inclu
 		db.prepare("SELECT workerState FROM intake WHERE issue=?").get(issue)
 			?.workerState;
 	assert.equal(state(1), "waiting-decision");
-	wakeDecision(db, 1, "y");
+	wakeDecision(db, 1, "old", 10, 11, "Approve");
 	assert.equal(state(1), "waiting-decision");
-	wakeDecision(db, 1, "x");
+	wakeDecision(db, 1, "x", 11, 11, "Approve");
+	wakeDecision(db, 1, "x", 11, 11, "Approve");
+	assert.equal(
+		db
+			.prepare(
+				"SELECT wake FROM material_decisions WHERE issue=1 AND digest='x'",
+			)
+			.get()?.wake,
+		1,
+	);
 	assert.equal(state(1), "pending");
-	wakeDecision(db, 2, "y");
+	wakeDecision(db, 2, "y", 12, 11, "Approve");
 	pauseDecision(db, "b", 2, "y");
 	assert.equal(state(2), "pending");
 	db.close();

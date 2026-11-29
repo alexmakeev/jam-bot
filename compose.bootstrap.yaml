@@ -1,0 +1,45 @@
+name: jam-bot-service
+services:
+  receiver:
+    image: ${JAM_RECEIVER_IMAGE:?Set the locally loaded receiver image}
+    pull_policy: never
+    user: "${JAM_RUNTIME_UID}:${JAM_RUNTIME_GID}"
+    init: true
+    restart: unless-stopped
+    cpus: 4
+    mem_limit: 4g
+    pids_limit: 256
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
+    command: [flock, -n, -F, /var/lib/jam/owner.lock, node, dist/src/webhook-service.js, bootstrap]
+    environment:
+      JAM_STATE_DIR: /var/lib/jam
+      JAM_BOOTSTRAP_MODE: "1"
+      JAM_SERVER_ID: ${JAM_SERVER_ID:?Install the management identity}
+      JAM_MANAGEMENT_TOKEN_FILE: /run/secrets/management-verifier
+      JAM_MANAGEMENT_HOSTS: 127.0.0.1:${JAM_HOST_PORT:-19739}
+    ports:
+      - "127.0.0.1:${JAM_HOST_PORT:-19739}:19739"
+    volumes:
+      - type: volume
+        source: state
+        target: /var/lib/jam
+        volume:
+          nocopy: true
+    secrets:
+      - management-verifier
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:19739/health').then(r => process.exit(r.ok ? 0 : 1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 5s
+volumes:
+  state:
+secrets:
+  management-verifier:
+    file: ${HOME}/.jam-bot/management/owner.sha256

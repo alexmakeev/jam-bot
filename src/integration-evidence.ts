@@ -20,7 +20,7 @@ export interface IntegrationEvidenceCard {
 	baseline: RunEvidence;
 	red: RunEvidence;
 	implementationConsultations: { inputDigest: string; advice: Advice[] };
-	workerReview: { output: string };
+	workerReview: { output: string; outcome?: import("./native-role-outcome.js").NativeRoleOutcome };
 	artifacts?: { name: string; url: string; digest: string }[];
 }
 const digest = (text: string) =>
@@ -75,8 +75,10 @@ export function integrationEvidence(
 				summary: a.text.slice(0, 1200),
 				fullDigest: digest(a.text),
 			})),
-			workerVerdict: card.workerReview.output.slice(0, 3000),
-			workerVerdictDigest: digest(card.workerReview.output),
+			workerVerdict: card.workerReview.outcome ?? card.workerReview.output.slice(0, 3000),
+			...(card.workerReview.outcome ? { workerReasons: card.workerReview.output.slice(0, 3000) } : {}),
+			workerVerdictDigest: digest(card.workerReview.outcome
+				? JSON.stringify([card.workerReview.outcome, card.workerReview.output]) : card.workerReview.output),
 		});
 	}
 	return reviewPacket(fields, limit);

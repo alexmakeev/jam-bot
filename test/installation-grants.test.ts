@@ -215,3 +215,21 @@ test("signed grant batches, partial retries, revocation and regrant preserve an 
 	assert.equal(stops, 1);
 	assert.equal(starts, 2);
 });
+
+test('retirement blocks static old ownership, catalog reconnect and signed regrant for one repository',async t=>{
+ const state=await mkdtemp(join(tmpdir(),'jam-retired-'));t.after(()=>rm(state,{recursive:true,force:true}));
+ const env={JAM_GITHUB_APP_ID:'8',JAM_INSTALLATION_ID:'33',JAM_RETIRED_REPOSITORY_IDS:'11'};
+ await assert.rejects(openTopics(state,new Set(),{...env,JAM_REPOSITORY:'fixture/old',JAM_REPOSITORY_ID:'11'}),/retired/);
+ const routes=new Map<string,TopicRuntime>();
+ const identify=async(name:string,installation:number)=>({repoId:name==='fixture/old'?11:12,repository:name,installation,accountId:21});
+ const retired=new Set([11]);
+ const connect=projectConnector(state,routes,()=>{},identify,undefined,undefined,retired);
+ await assert.rejects(connect('https://github.com/fixture/old',33),/retired/);
+ const grants=new InstallationGrants(state,routes,connect,env,undefined,retired);
+ t.after(()=>{grants.db.close();for(const route of routes.values())route.journal.db.close();});
+ const installation={id:33,app_id:8,account:{id:21,login:'fixture'}};
+ assert.equal(grants.accept('installation_repositories',randomUUID(),{action:'added',installation,repositories_added:[{id:11,full_name:'fixture/old'},{id:12,full_name:'fixture/sandbox'}]}),202);
+ assert.equal(await grants.next(),true);
+ assert.equal(await grants.next(),false);
+ assert.deepEqual([...routes.keys()],['33/12']);
+});

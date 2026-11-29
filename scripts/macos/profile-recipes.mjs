@@ -15,6 +15,30 @@ const ownRepository='alexmakeev/jam-bot';
 const ownRecipeImage='sha256:af6518a66aeaab0353568447cc00ecff09838cf969b22d1947ed5a9a2478f3c9';
 const safeRepo=/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 
+const positiveId = value => Number.isSafeInteger(value) && value > 0;
+
+export function scopedIssueCohort(project, scoped) {
+  const pins = project.controlledCohort;
+  if (pins === undefined) return;
+  if (!scoped || project.controlledIssue !== undefined || !Array.isArray(pins) ||
+      pins.length < 2 || pins.length > 3 ||
+      pins.some(pin => !pin || Object.keys(pin).length !== 2 || !positiveId(pin.number) || !positiveId(pin.issueId)) ||
+      new Set(pins.map(pin => pin.number)).size !== pins.length ||
+      new Set(pins.map(pin => pin.issueId)).size !== pins.length)
+    throw Error('Invalid scoped publisher cohort');
+  return new Map(pins.map(pin => [pin.number, pin.issueId]));
+}
+
+export function allowsCohortRequest(cohort, req) {
+  if (!cohort) return true;
+  if (req.action === 'project-profile') return req.issue === undefined || cohort.has(req.issue);
+  if (req.action === 'seed') return req.scope === undefined ||
+    (typeof req.scope === 'string' && /^issue:[1-9][0-9]*$/.test(req.scope) && cohort.has(Number(req.scope.slice(6))));
+  return Array.isArray(req.cards) && req.cards.length > 0 &&
+    req.cards.every(card => cohort.has(card?.issue)) &&
+    new Set(req.cards.map(card => card.issue)).size === req.cards.length;
+}
+
 export function projectRecipes(config) {
   const projects=config.projects ?? Object.fromEntries(config.repositories.map(repo=>[repo,{image:config.image,recipe:'node-strip'}]));
   for (const [repo,project] of Object.entries(projects)) {
@@ -24,7 +48,8 @@ export function projectRecipes(config) {
         project.calculatorBrowserImage || project.sumBrowserImage || project.autoDeployCalculator || project.autoDeploySum))
       throw Error('Invalid disconnected own-repository recipe scope');
     if(project?.clearTotalsCard!==undefined && (!project.sumBrowserImage || !Number.isSafeInteger(project.clearTotalsCard) || project.clearTotalsCard<1))throw Error('Invalid clear totals work card');
-    if(project?.sumBrowserImage && (project.recipe!=='node-strip'||!/^sha256:[a-f0-9]{64}$/.test(project.sumBrowserImage)||!Number.isSafeInteger(project.runningTotalsCard)||project.runningTotalsCard<1))throw Error('Invalid sum page recipe');
+    if(project?.runningTotalsCard!==undefined && (!project.sumBrowserImage || !Number.isSafeInteger(project.runningTotalsCard) || project.runningTotalsCard<1))throw Error('Invalid running totals work card');
+    if(project?.sumBrowserImage && (project.recipe!=='node-strip'||!/^sha256:[a-f0-9]{64}$/.test(project.sumBrowserImage)))throw Error('Invalid sum page recipe');
     if (project?.calculatorSpecCards && (!project.calculatorBrowserImage || Object.entries(project.calculatorSpecCards).some(([check,issue])=>!['dragons','reset','staticSvg'].includes(check) || !Number.isSafeInteger(issue) || issue<1))) throw Error('Invalid calculator acceptance mapping');
     if (project?.calculatorBrowserImage && (project.recipe!=='typescript-build' || !/^sha256:[a-f0-9]{64}$/.test(project.calculatorBrowserImage))) throw Error('Invalid calculator browser image');
     if (!safeRepo.test(repo) || !project || !recipes.has(project.recipe) || typeof project.image!=='string' || !project.image || project.image.startsWith('-')) {
@@ -48,8 +73,21 @@ export function developmentRecipe(project,issue,deployed){
   const checks=['baseline','assertion-red','worker-green','combined-green'];
   if(browser.image)checks.push('browser-'+browser.site,...browser.checks.map(name=>'browser-'+name));
   if(deployed)checks.push('deployed-svg');
-  const identity=createHash('sha256').update(JSON.stringify([project.recipe,project.qualityGate,project.image,browser.image??null,checks])).digest('hex');
-  return {version:1,issue,recipe:project.recipe,identity,checks};
+  const publicationScope=project.recipe===compiledRecipe && issue===project.controlledIssue && !deployed &&
+    project.releaseProfile?.profileRef==='dev' && !project.releaseProfile.recipe &&
+    !project.releaseProfile.channels && !project.releaseProfile.environments
+    ? 'dev-only' : undefined;
+  const inputs=[project.recipe,project.qualityGate,project.image,browser.image??null,checks];
+  if(publicationScope)inputs.push(publicationScope);
+  const identity=createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+  return {version:1,issue,recipe:project.recipe,identity,checks,...(publicationScope?{publicationScope}:{})};
+}
+
+export function developmentRecipePredecessor(project,issue,deployed){
+  const current=developmentRecipe(project,issue,deployed);
+  if(current?.publicationScope==='dev-only'){
+    return developmentRecipe({...project,controlledIssue:undefined},issue,deployed);
+  }
 }
 
 const buildAndTest = `
@@ -165,7 +203,10 @@ export async function testCandidate({project,tree,files,sha,base,name,approvedIs
     const execution={stage:stage??'test',tree:executionTree,productionRevision:stage==='test-red'?base:sha,testRevision:sha};
     await writeFile(join(quality,'input.json'),JSON.stringify({recipe:project.recipe,sha,files:qualityFiles,changed,baseline,execution}),{mode:0o644});
   } catch(error){await rm(quality,{recursive:true,force:true});throw error;}
-  const args=['run','--rm','--name',name,'--network','none','--read-only','--cap-drop','ALL','--user','1000:1000',
+  const linuxUid=process.platform==='linux' ? process.geteuid() : 0;
+  const uid=linuxUid || 1000;
+  const gid=linuxUid ? process.getegid() : 1000;
+  const args=['run','--rm','--name',name,'--network','none','--read-only','--cap-drop','ALL','--user',uid+':'+gid,
     '--label','jam-bot.validation='+name,
     '--env','JAM_STATIC_GATE='+(project.qualityGate==='development-static-v1'?'1':'0'),
     '--security-opt','no-new-privileges','--pids-limit','128','--memory',compiled?'1536m':'512m','--cpus','1','--tmpfs',compiled?'/tmp:rw,nosuid,nodev,size=96m':'/tmp:rw,noexec,nosuid,size=32m',
@@ -175,7 +216,7 @@ export async function testCandidate({project,tree,files,sha,base,name,approvedIs
     '--mount','type=bind,src='+tree+',dst=/code,readonly','-w','/code'];
   if(compiled)args.push('--pull','never','--env','HOME=/tmp','--env','JAM_VALIDATION_STAGE='+stage,
     '--mount','type=bind,src='+fileURLToPath(new URL('./own-management-smoke.mjs',import.meta.url))+',dst=/gate/own-management-smoke.mjs,readonly');
-  if (build) args.push('--tmpfs','/workspace:rw,nosuid,nodev,size='+(compiled?'160m':'96m')+',uid=1000,gid=1000,mode=700');
+  if (build) args.push('--tmpfs','/workspace:rw,nosuid,nodev,size='+(compiled?'160m':'96m')+',uid='+uid+',gid='+gid+',mode=700');
   try {
     const {stdout,stderr}=await run('docker',[...args,'--entrypoint',entry,project.image,...argv],{timeout:90000,maxBuffer:1024*1024});
     const log='Recipe: '+project.recipe+'\nImage: '+project.image+'\nBuild: '+(build?'tsc -p tsconfig.json':'native Node type stripping')+

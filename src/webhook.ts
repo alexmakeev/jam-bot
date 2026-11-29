@@ -1,13 +1,24 @@
+import { devStageMatches, ownDevStructuredTopic } from "./dev-structured-stage.js";
+import { LeoInbox } from "./leo-routing.js";
+import { parseTaskCard } from "./profile-card.js";
 import { startHumanTurn } from "./work-progress.js";
 import type { InstallationGrants } from "./installation-grants.js";
-import { decisionReply, wakeDecision } from "./material-decision.js";
+import { decisionReply, receiveDecisionReply } from "./material-decision.js";
+import {
+	developmentRecoveryReply,
+	receiveDevelopmentRecovery,
+} from "./development-recovery.js";
 import { storeReleaseApprovalHint } from "./release-approval-hint.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
 	createServer,
 	type IncomingMessage,
+	type IncomingHttpHeaders,
 	type ServerResponse,
 } from "node:http";
+import { type Delivery, type Wire } from "./shared-app-owner.js";
+import { receiveSharedWebhook } from "./shared-app-http.js";
+import type { RoutedDeliveryLedger } from "./routed-delivery-ledger.js";
 import { topicKey, type TopicRuntime } from "./topics.js";
 import type { ManagementHandler } from "./management-transport.js";
 import { TaskAdmission } from "./task-admission.js";
@@ -54,6 +65,24 @@ async function receive(
 	const expected = createHmac("sha256", secret).update(bytes).digest();
 	if (!timingSafeEqual(expected, Buffer.from(sig.slice(7), "hex")))
 		return end(403);
+	const result = await receiveVerified(bytes, req.headers, routes, canApprove, admission, grants);
+	return end(result.status);
+}
+
+type EventResult = { status: number; disposition: "accepted" | "ignored" | "unavailable" | "conflict" };
+async function receiveVerified(
+	bytes: Buffer,
+	headers: IncomingHttpHeaders,
+	routes: Routes,
+	canApprove: typeof hasTaskWriteAccess,
+	admission: TaskAdmission,
+	grants?: InstallationGrants,
+	routed = false,
+): Promise<EventResult> {
+	const end = (status: number, effect = false): EventResult => ({
+		status,
+		disposition: status === 409 ? "conflict" : status >= 400 ? "unavailable" : effect || status === 202 ? "accepted" : "ignored",
+	});
 	let data: ReturnType<typeof JSON.parse>;
 	try {
 		data = JSON.parse(bytes.toString("utf8"));
@@ -61,15 +90,15 @@ async function receive(
 		return end(400);
 	}
 	if (!data || typeof data !== "object" || Array.isArray(data)) return end(400);
-	const type = req.headers["x-github-event"];
+	const type = headers["x-github-event"];
 	if (
 		(type === "installation" && ["created", "deleted"].includes(data.action)) ||
 		(type === "installation_repositories" &&
 			["added", "removed"].includes(data.action))
 	)
 		return end(
-			grants
-				? grants.accept(type, req.headers["x-github-delivery"], data)
+			routed ? 503 : grants
+				? grants.accept(type, headers["x-github-delivery"], data)
 				: 204,
 		);
 	const approvalComment =
@@ -81,6 +110,11 @@ async function receive(
 		data.action === "created" &&
 		typeof data.comment?.body === "string" &&
 		decisionReply.exec(data.comment.body);
+	const recovery =
+		type === "issue_comment" &&
+		data.action === "created" &&
+		typeof data.comment?.body === "string" &&
+		developmentRecoveryReply.exec(data.comment.body);
 	const humanComment =
 		type === "issue_comment" &&
 		data.action === "created" &&
@@ -119,25 +153,59 @@ async function receive(
 	const route = routes.get(topicKey(installation, repoId));
 	if (!route || data.repository.full_name !== route.topic.repository)
 		return end(403);
+	if (process.env.JAM_DEV_STRUCTURED_BINDING_FILE && ownDevStructuredTopic(route.topic) && !route.devLeo) return end(503);
 	if (dependencyEvent || withdrawal) {
 		if (!usesDependencies(route.topic)) return end(204);
-		const delivery = req.headers["x-github-delivery"];
+		const delivery = headers["x-github-delivery"];
 		if (typeof delivery !== "string" || !deliveryId.test(delivery))
 			return end(400);
 		route.journal.wakeDependencies(delivery.toLowerCase());
-		return end(204);
+		return end(204, true);
 	}
+  if (route.devLeo && humanComment) {
+    const {issue, comment, sender} = data;
+    const delivery = headers["x-github-delivery"];
+    if (issue.number !== route.devLeo.issue || issue.id !== route.devLeo.issueId) return end(409);
+    if (typeof delivery !== "string" || !deliveryId.test(delivery) ||
+        typeof issue.title !== "string" || issue.title.length > 512 ||
+        typeof comment.body !== "string" || Buffer.byteLength(comment.body) > 65536) return end(400);
+    if (sender.id !== 4517420 || issue.user?.id !== 4517420 ||
+        typeof sender.login !== "string" || !/^[A-Za-z0-9-]+$/.test(sender.login) ||
+        !await canApprove(route.topic, sender)) return end(204);
+    const result = new LeoInbox(route.journal.db).record({
+      delivery: delivery.toLowerCase(), issue: issue.number, issueId: issue.id, action: "comment",
+      actorId: sender.id, actorLogin: sender.login, authorId: issue.user.id,
+      commentId: comment.id, title: issue.title, body: comment.body,
+    }, false);
+    return end(result === "conflict" ? 409 : 202);
+  }
 	if (humanComment)
 		startHumanTurn(route.state, data.issue.number, data.comment.id);
+	if (recovery) {
+		if (humanComment && data.sender.id > 0)
+			await receiveDevelopmentRecovery(
+				route.topic,
+				route.state,
+				route.journal,
+				data.issue.number,
+				recovery[1]!,
+				data.comment.id,
+				data.sender,
+			);
+		return end(204, humanComment);
+	}
 	if (decision) {
-		if (
-			data.sender?.type === "User" &&
-			data.sender.id === data.comment.user?.id &&
-			!data.issue?.pull_request &&
-			Number.isSafeInteger(data.issue?.number)
-		)
-			wakeDecision(route.journal.db, data.issue.number, decision[2]!);
-		return end(204);
+		if (humanComment)
+			await receiveDecisionReply(
+				route.topic,
+				route.journal.db,
+				data.issue.number,
+				decision[2]!,
+				data.comment.id,
+				data.sender,
+				decision[1] === "Approve" ? "Approve" : "Decline",
+			);
+		return end(204, humanComment);
 	}
 	if (approvalComment) {
 		if (!data.issue?.pull_request && data.sender?.type === "User")
@@ -149,10 +217,10 @@ async function receive(
 				data.comment,
 				data.sender.id,
 			);
-		return end(204);
+		return end(204, !data.issue?.pull_request && data.sender?.type === "User");
 	}
-	if (humanComment) return end(204);
-	const delivery = req.headers["x-github-delivery"];
+	if (humanComment) return end(204, true);
+	const delivery = headers["x-github-delivery"];
 	const issue = data.issue;
 	if (!issue || typeof issue !== "object") return end(400);
 	// GitHub sends a separate typed delivery even when Task was selected during creation.
@@ -203,8 +271,8 @@ async function receive(
 		(author.id !== actor.id && !(await canApprove(route.topic, author)))
 	)
 		return end(204);
-	const status = await admission.admit(route, {
-		delivery,
+	const event = {
+		delivery: route.devLeo ? delivery.toLowerCase() : delivery,
 		issue: issue.number,
 		action: "task",
 		approvalSource: data.action,
@@ -215,10 +283,124 @@ async function receive(
 		authorLogin: author.login,
 		kind,
 		title: issue.title,
-		body: issue.body ?? "",
-	});
-	return end(status);
+    body: issue.body ?? "",
+  } as const;
+  if (route.devLeo) {
+    const card = parseTaskCard(event.title, event.body, kind, route.topic.defaultClass);
+    if (issue.id !== route.devLeo.issueId || card?.kind !== "development" ||
+        !devStageMatches(event, card.files, route.devLeo)) return end(409);
+    const inbox = new LeoInbox(route.journal.db);
+    const recorded = inbox.record({
+      delivery: event.delivery, issue: event.issue, issueId: issue.id, action: event.approvalSource,
+      actorId: event.actorId, actorLogin: event.actorLogin, authorId: event.authorId,
+      title: event.title, body: event.body,
+    }, true);
+    if (recorded === "conflict") return end(409);
+    if (recorded === "duplicate" && inbox.signedTaskIssueId(event.delivery) === undefined) return end(routed ? 503 : 202);
+    const status = await admission.admit(route, event);
+    inbox.settled(event.delivery);
+    return end(status);
+  }
+  return end(await admission.admit(route, event));
 }
+type IssuePin = { number: number; issueId: number };
+
+function routedPilotDisposition(
+	event: Delivery, body: Uint8Array, pins: IssuePin[], repository?: string, cohort = false,
+): "pilot" | "ignored" | "unavailable" {
+	let payload;
+	try { payload = JSON.parse(Buffer.from(body).toString("utf8")); }
+	catch { return "unavailable"; }
+	const matches = (issue: { number?: number; id?: number } | undefined) =>
+		pins.some(pin => issue?.number === pin.number && issue.id === pin.issueId);
+	if (cohort && event.event === "issue_dependencies") {
+		const repositoryUrl = "https://api.github.com/repos/" + repository;
+		const blocked = payload?.blocked_issue, blocking = payload?.blocking_issue;
+		return matches(blocked) && matches(blocking) && blocked.id !== blocking.id &&
+			blocked.id === payload.blocked_issue_id && blocking.id === payload.blocking_issue_id &&
+			blocked.repository_url === repositoryUrl && blocking.repository_url === repositoryUrl &&
+			[payload.blocked_issue_repo, payload.blocking_issue_repo].every(repo =>
+				repo === undefined || (repo?.id === event.scope.repo && repo.full_name === repository)) &&
+			!blocked.pull_request && !blocking.pull_request ? "pilot" : "unavailable";
+	}
+	const issue = payload?.issue;
+	const enrolledSender = payload?.sender?.id === event.scope.account && payload.sender.type === "User";
+	if (matches(issue)) {
+		if (event.event === "issues" && ["opened", "typed", "edited", "reopened"].includes(payload.action) && !enrolledSender)
+			return "unavailable";
+		return "pilot";
+	}
+	if (repository && event.event === "issues" && payload?.action === "opened" &&
+		Number.isSafeInteger(issue?.number) && issue.number > 0 &&
+		Number.isSafeInteger(issue.id) && issue.id > 0 &&
+		!pins.some(pin => issue.number === pin.number || issue.id === pin.issueId) &&
+		issue.type == null && issue.pull_request == null &&
+		payload.repository?.id === event.scope.repo && payload.repository.full_name === repository &&
+		payload.installation?.id === event.scope.installation &&
+		(payload.installation.app_id === undefined || payload.installation.app_id === event.scope.app) &&
+		enrolledSender && issue.user?.id === event.scope.account && issue.user.type === "User")
+		return "ignored";
+	return "unavailable";
+}
+
+export function matchesRoutedPilot(
+	event: Delivery, body: Uint8Array, pilot: { number: number; issueId: number },
+) {
+	return routedPilotDisposition(event, body, [pilot]) === "pilot";
+}
+
+export function routedIntake(
+	routes: Routes,
+	ledger: RoutedDeliveryLedger,
+	canApprove = hasTaskWriteAccess,
+	admission = new TaskAdmission(),
+	pilot?: IssuePin,
+	cohort?: IssuePin[],
+) {
+	const pins = cohort ?? (pilot ? [pilot] : undefined);
+	return (event: Delivery) => ledger.deliver(event, async () => {
+		const route = routes.get(topicKey(event.scope.installation, event.scope.repo));
+		if (!route) return "stale";
+		const body = Buffer.from(event.body, "base64");
+		if (pins) {
+			const disposition = routedPilotDisposition(event, body, pins, route.topic.repository, Boolean(cohort));
+			if (disposition !== "pilot") return disposition;
+		}
+		const result = await receiveVerified(body, {
+			"x-github-event": event.event, "x-github-delivery": event.delivery,
+		}, routes, canApprove, admission, undefined, true);
+		return result.disposition;
+	});
+}
+
+type RoutedReceiver = {
+	secret: string;
+	receive: (wire: Wire) => Promise<Wire>;
+};
+
+async function receivePrivate(req: IncomingMessage, res: ServerResponse, routed: RoutedReceiver) {
+	const sizeLimit = req.url === "/github" ? limit : 8192;
+	const parts: Buffer[] = [];
+	let size = 0;
+	for await (const part of req.iterator({destroyOnReturn:false})) {
+		size += part.length;
+		if (size > sizeLimit) {
+			res.writeHead(413, { connection: "close" }).end();
+			return;
+		}
+		parts.push(part);
+	}
+	const bytes = Buffer.concat(parts);
+	const one = (key: string) => req.headersDistinct[key]?.length === 1 ? req.headersDistinct[key]?.[0] : undefined;
+	const answer = req.url === "/github"
+		? await receiveSharedWebhook(routed.secret, {
+			envelope: one("x-jam-forward") ?? "", signature: one("x-hub-signature-256") ?? "",
+			event: one("x-github-event") ?? "", delivery: one("x-github-delivery") ?? "",
+		}, bytes, routed.receive)
+		: await routed.receive(JSON.parse(bytes.toString("utf8")));
+	res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+}
+
 export function webhook(
 	routes: Routes,
 	secret: string,
@@ -226,6 +408,7 @@ export function webhook(
 	admission = new TaskAdmission(),
 	management?: ManagementHandler,
 	grants?: InstallationGrants,
+	routed?: RoutedReceiver,
 ) {
 	return createServer(
 		{ requestTimeout: 30_000, headersTimeout: 15_000, maxHeaderSize: 16384 },
@@ -235,7 +418,9 @@ export function webhook(
 			const handled =
 				management && isManagement
 					? management(req, res)
-					: receive(req, res, routes, secret, canApprove, admission, grants);
+					: routed && req.method === "POST" && ["/github", "/jam/ownership"].includes(req.url ?? "")
+						? receivePrivate(req, res, routed)
+						: receive(req, res, routes, secret, canApprove, admission, grants);
 			handled.catch(() => {
 				if (!res.headersSent) res.writeHead(503);
 				res.end();

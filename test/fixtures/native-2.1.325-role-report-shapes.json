@@ -1,0 +1,22 @@
+[
+  {
+    "role": "assignment",
+    "captureTime": "2026-11-25T04:44:02.824Z",
+    "originalPromptRow": 188,
+    "producerReplyBytes": 6366,
+    "coordinatorCopy": null
+  },
+  {
+    "role": "architect",
+    "captureTime": "2026-11-25T04:44:02.838Z",
+    "originalPromptRow": 149,
+    "producerReplyBytes": 3019,
+    "coordinatorCopy": {
+      "row": 199,
+      "isMeta": null,
+      "matchingActorFrames": 2,
+      "exactCopies": 1,
+      "afterNextPromptRow": 188
+    }
+  }
+]

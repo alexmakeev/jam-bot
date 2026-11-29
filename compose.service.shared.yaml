@@ -1,0 +1,28 @@
+services:
+  receiver:
+    environment:
+      JAM_WEBHOOK_SECRET_FILE: !reset null
+      JAM_GITHUB_APP_KEY_FILE: !reset null
+      JAM_SHARED_CONSUMER_FILE: /run/jam-shared-consumer/consumer.json
+    secrets: !override [management-verifier]
+    volumes:
+      - type: bind
+        source: ${JAM_SHARED_STATE_DIR:?Set the existing shared receiver state directory}
+        target: /var/lib/jam
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${JAM_SHARED_CONSUMER_DIR:?Set the protected shared receiver configuration directory}
+        target: /run/jam-shared-consumer
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${JAM_SHARED_PEER_DIR:?Set the private receiver issuer socket directory}
+        target: /run/jam-peers
+        read_only: true
+        bind:
+          create_host_path: false
+secrets:
+  app-key: !reset null
+  webhook: !reset null

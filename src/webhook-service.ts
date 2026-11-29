@@ -1,3 +1,8 @@
+import { RoleStageFailure } from "./role-failure.js";
+import { PersistentNativeLead, checkNativeArtifactEffects, recoveredNativeIntake } from "./native-persistent-lead.js";
+import { consumeDevLeo } from "./dev-leo-intake.js";
+import { configuredSandboxStructuredStage } from "./sandbox-structured-stage.js";
+import { configuredDevStage } from "./dev-structured-stage.js";
 import { parseTaskCard } from "./profile-card.js";
 import { refreshProjectValues } from "./project-values.js";
 import { DecisionPending, pauseDecision } from "./material-decision.js";
@@ -8,6 +13,7 @@ import {
 	realpath,
 	mkdir,
 	rm,
+	rmdir,
 	writeFile,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -30,7 +36,7 @@ import {
 	publishTimeline,
 	pendingProgress,
 } from "./work-progress.js";
-import { Journal } from "./intake-journal.js";
+import { Journal, type Intake } from "./intake-journal.js";
 import { withoutEnvironmentAuthority } from "./environment-runner.js";
 import { TaskAdmission } from "./task-admission.js";
 import {
@@ -44,7 +50,7 @@ import {
 	WORKER_ACCEPTANCE_BODY,
 } from "./approved-worker.js";
 import { deliverConnectionNotice } from "./connection-notice.js";
-import { configuredTopics, openTopics, type TopicRuntime } from "./topics.js";
+import { configuredTopics, openTopics, topicKey, type TopicRuntime } from "./topics.js";
 import { IntegrationQueue, type ReadyBranch } from "./integration-queue.js";
 import { BranchValidation } from "./branch-validation.js";
 import {
@@ -62,22 +68,31 @@ import {
 	pausedRepositories,
 	projectConnector,
 	restoreManagedTopics,
+	managedTopicBinding,
 } from "./management-projects.js";
 import { createManagement } from "./management.js";
-import { webhook } from "./webhook.js";
+import { routedIntake, webhook } from "./webhook.js";
+import { createSharedOwner } from "./shared-app-owner.js";
+import { RoutedDeliveryLedger } from "./routed-delivery-ledger.js";
+import { configuredSharedConsumer } from "./shared-app-consumer.js";
+import { serverIdentity } from "./management-projects.js";
 import {
 	DependencyHold,
 	DependencyTaskWithdrawn,
 	usesDependencies,
 	verifyDependencies,
 } from "./github-dependencies.js";
-import { verifyOwnPilotJournal } from "./own-pilot.js";
+import { ownPilotRepository, privateControl, verifyOwnPilotJournal } from "./own-pilot.js";
+import { recordOwnPilotTransition, type SuccessionRequest } from "./own-pilot-transition.js";
 import { nativeLeadOccupied } from "./native-lead.js";
 import {
 	NativeConsumerLane,
 	type NativeConsumerTransport,
 } from "./native-consumer-lane.js";
-import { NativeRoleDeferred } from "./native-worker-wait.js";
+import { NativeRoleDeferred, NativeWorkerWaits, verifyClosedNativeCohort } from "./native-worker-wait.js";
+import { appReader } from "./github-app.js";
+import { existsSync } from "node:fs";
+import { reconcileIssueArtifacts } from "./issue-artifact-recovery.js";
 import { observeTopicStep } from "./run-observations.js";
 
 function required(name: string): string {
@@ -99,20 +114,31 @@ async function requireOwnerLock(path: string) {
 	throw new Error("Start the service under flock -n -F " + path);
 }
 export async function consume(
-	{ journal, topic, state }: TopicRuntime,
+	{ journal, topic, state, devLeo }: TopicRuntime,
 	signal: AbortSignal,
 	nativeTransport?: NativeConsumerTransport,
+  devStage?: Awaited<ReturnType<typeof configuredDevStage>>,
+  dispatch = dispatchApprovedWorker,
+  structuredStage?: Awaited<ReturnType<typeof configuredSandboxStructuredStage>>,
 ) {
+	const durableNative = nativeTransport?.durableReports === true;
+	if (!durableNative && !structuredStage && journal.db.prepare(`SELECT 1 FROM intake
+		WHERE nativeVerdicts=1 AND action='task' AND state<>'rejected' LIMIT 1`).get())
+		throw Error("Pinned native verdict tasks require their original native consumer");
 	const integrations = new IntegrationQueue(journal.db);
 	const validations = new BranchValidation(journal.db);
 	validations.recover();
-	const runtime = { journal, topic, state };
+	const runtime = { journal, topic, state, devLeo };
+	if (structuredStage && (nativeTransport || devStage)) throw Error("Structured Sandbox requires exclusive topic execution");
+	const structuredOwners = new Map<string,{files:string[]; progress:Promise<void>}>();
+	const structuredDeliveries = () => [...structuredOwners.keys()];
+	let structuredFailure: unknown;
 	const native = nativeTransport
 		? new NativeConsumerLane(runtime, nativeTransport)
 		: undefined;
 	const dependencyAware = usesDependencies(topic);
 	const overlap =
-		!native &&
+		!native && !structuredStage &&
 		dependencyAware &&
 		(process.env.JAM_DEVELOPMENT_ADVICE_OVERLAP_REPOSITORIES ?? "")
 			.split(",")
@@ -219,12 +245,17 @@ export async function consume(
 				(task) => task.body !== WORKER_ACCEPTANCE_BODY,
 			);
 		const due = await readyAdvice();
-		if (due) return journal.resumeAdvice(due.delivery);
-		const occupied = journal
-			.activeAdviceWaits()
-			.flatMap((row) => row.wait.files);
+		if (due) {
+			const task = journal.resumeAdvice(due.delivery, false, durableNative);
+			if (task) return task;
+		}
+		const occupied = [
+			...journal.activeAdviceWaits().flatMap(row=>row.wait.files),
+			...[...structuredOwners.values()].flatMap(owner=>owner.files),
+		];
 		const epoch = journal.dependencyEpoch();
-		for (const task of journal.pendingWorkers()) {
+		const sharesNative = durableNative && native ? (task: Intake) => native.canAdmit(filesOf(task)) : undefined;
+		for (const task of structuredStage ? journal.pendingStructuredWorkers(structuredDeliveries()) : journal.pendingWorkers(sharesNative)) {
 			if (occupied.length && !compatible(filesOf(task), occupied)) continue;
 			const previous = waits.get(task.delivery);
 			if (
@@ -263,11 +294,14 @@ export async function consume(
 				}
 				if (epoch !== journal.dependencyEpoch()) return;
 			}
-			const claimed = journal.nextWorker(
+			const claimed = structuredStage
+				? journal.nextStructuredWorker(task.delivery,structuredDeliveries(), candidate => validations.canStart(candidate,topic.defaultClass))
+				: journal.nextWorker(
 				(candidate) =>
 					candidate.delivery === task.delivery &&
 					validations.canStart(candidate, topic.defaultClass),
 				(candidate) => candidate.body !== WORKER_ACCEPTANCE_BODY,
+				sharesNative,
 			);
 			if (claimed) {
 				waits.delete(task.delivery);
@@ -275,21 +309,133 @@ export async function consume(
 			}
 		}
 	};
+	const runWorker = async (execution:Intake) => {
+		try {
+			await observeTopicStep(
+				state,
+				execution.issue,
+				"worker",
+				() =>
+					dispatch(
+						execution,
+						topic,
+						state,
+						signal,
+						journal.lead().id,
+						{
+							issueId: devLeo?.issueId ?? structuredStage?.issueId(execution.issue),
+							adviceLane: adviceLane(execution),
+							beforeSpecification,
+							nativeStage: devStage?.stage(execution, filesOf(execution)) ?? structuredStage?.stage(execution,filesOf(execution)) ?? native?.stage(execution, filesOf(execution)),
+						},
+					),
+				undefined,
+				(error) =>
+					error instanceof NativeRoleDeferred ? "parked" : "error",
+			);
+			if (!native?.finish(execution))
+				journal.finishWorker(execution.delivery);
+		} catch (err) {
+			if (native && err instanceof NativeRoleDeferred && err.job) {
+				const authorize = () =>
+					validateTaskApproval(
+						topic,
+						execution.issue,
+						approvalFromEvent(execution),
+					);
+				native.park(execution, err, async () => {
+					await authorize();
+					const card = parseTaskCard(
+						execution.title,
+						execution.body,
+						execution.kind,
+						topic.defaultClass,
+					);
+					if (card?.kind !== "development")
+						throw Error(
+							"Native stage requires an approved Development card",
+						);
+					await verifyDependencies(
+						state,
+						topic,
+						journal.db,
+						execution.issue,
+						signal,
+						authorize,
+						card.dependencies,
+					);
+				});
+				return;
+			}
+			if (err instanceof ConsultationDeferred) {
+				const wait = journal.adviceWait(execution.delivery)?.wait;
+				if (!wait)
+					throw Error("Consultation yielded without a recorded checkpoint");
+				recordProgress(
+					state,
+					execution.issue,
+					"implementation-advice-awaiting:" + wait.id,
+					"Implementation advice is running. JAM released the native lane for a compatible work card.",
+				);
+				return;
+			}
+			if (err instanceof IntegrationLaneYield) {
+				journal.parkWorkerForIntegration(execution.delivery);
+				return;
+			}
+			if (err instanceof NativeLaneYield) {
+				journal.yieldWorker(execution.delivery);
+				return;
+			}
+			if (err instanceof DependencyHold) {
+				hold(execution, err, journal.dependencyEpoch());
+				return;
+			}
+			if (err instanceof DecisionPending) {
+				pauseDecision(
+					journal.db,
+					execution.delivery,
+					execution.issue,
+					err.message,
+				);
+				return;
+			}
+			if (
+				err instanceof PublisherSeedUnavailable ||
+				err instanceof ProfileLookupUnavailable
+			) {
+				journal.deferPublisherSeed(execution.delivery);
+				return;
+			}
+			if (signal.aborted) return;
+			journal.finishWorker(
+				execution.delivery,
+				err instanceof Error ? err.message : "Worker dispatch failed",
+				err instanceof RoleStageFailure && err.cardLocal,
+			);
+			console.error(
+				"Worker dispatch requires review",
+				topic.repository,
+				execution.issue,
+			);
+		}
+	};
 	prepareReviewNotices(journal.db);
 	try {
-		journal.db
-			.prepare(
-				"UPDATE intake SET workerState='pending' WHERE workerState='waiting-decision'",
-			)
-			.run();
 		await migrateReviewNotices(runtime);
-		for (const row of journal.db
+		for (const row of (devLeo ? [] : journal.db
 			.prepare(
 				"SELECT delivery,issue FROM intake WHERE state='review' AND reason='Service stopped during dispatch'",
 			)
-			.all()) {
-			const receipt = await recoveredIntake(
-				{ issue: Number(row.issue), delivery: String(row.delivery) },
+			.all())) {
+			const original = { issue: Number(row.issue), delivery: String(row.delivery) };
+			const receipt = durableNative
+				? await recoveredNativeIntake(state,topic.cwd,topic.repository,original).catch(() => {
+					console.error("JAM original native intake requires reconciliation", topic.repository, original.issue);
+					return undefined;
+				})
+				: await recoveredIntake(
+				original,
 				journal.lead(),
 				topic.cwd,
 				topic.repository,
@@ -297,6 +443,7 @@ export async function consume(
 			if (receipt) journal.complete(receipt, true);
 		}
 		while (!signal.aborted) {
+			if (structuredFailure) throw structuredFailure;
 			await deliverReviewNotice(runtime, signal);
 			await native?.harvest();
 			const epoch = journal.dependencyEpoch();
@@ -305,10 +452,10 @@ export async function consume(
 				(head) => validateReviewedHead(runtime, head, signal),
 				signal,
 				Date.now(),
-				eligibleIntegration(epoch),
+				structuredOwners.size ? ()=>false : eligibleIntegration(epoch),
 			);
 			if (decision.batch) {
-				if (native?.busy()) {
+				if (native?.busy() || structuredOwners.size) {
 					await delay(250);
 					continue;
 				}
@@ -317,7 +464,9 @@ export async function consume(
 				if (!first)
 					throw Error("Integration claim did not contain an eligible head");
 				await observeTopicStep(state, first.issue, "integration", () =>
-					integrateReady(runtime, signal, integrations, batch),
+					integrateReady(runtime, signal, integrations, batch,
+						structuredStage?.integration(signal) ?? (durableNative ? native?.integration(signal) : undefined),
+						structuredStage?.checkEffects ?? (durableNative ? entries => checkNativeArtifactEffects(state, entries) : undefined)),
 				);
 				continue;
 			}
@@ -327,128 +476,26 @@ export async function consume(
 			}
 			const execution =
 				native?.resume() ??
-				(prefillDevelopmentTasks(topic, journal) || native?.busy()
+				(prefillDevelopmentTasks(topic, journal) || !durableNative && native?.busy()
 					? undefined
 					: await eligibleWorker());
 			if (execution) {
-				try {
-					await observeTopicStep(
-						state,
-						execution.issue,
-						"worker",
-						() =>
-							dispatchApprovedWorker(
-								execution,
-								topic,
-								state,
-								signal,
-								journal.lead().id,
-								{
-									adviceLane: adviceLane(execution),
-									beforeSpecification,
-									nativeStage: native?.stage(execution, filesOf(execution)),
-								},
-							),
-						undefined,
-						(error) =>
-							error instanceof NativeRoleDeferred ? "parked" : "error",
-					);
-					if (!native?.finish(execution))
-						journal.finishWorker(execution.delivery);
-				} catch (err) {
-					if (native && err instanceof NativeRoleDeferred && err.job) {
-						const authorize = () =>
-							validateTaskApproval(
-								topic,
-								execution.issue,
-								approvalFromEvent(execution),
-							);
-						native.park(execution, err, async () => {
-							await authorize();
-							const card = parseTaskCard(
-								execution.title,
-								execution.body,
-								execution.kind,
-								topic.defaultClass,
-							);
-							if (card?.kind !== "development")
-								throw Error(
-									"Native stage requires an approved Development card",
-								);
-							await verifyDependencies(
-								state,
-								topic,
-								journal.db,
-								execution.issue,
-								signal,
-								authorize,
-								card.dependencies,
-							);
-						});
-						continue;
-					}
-					if (err instanceof ConsultationDeferred) {
-						const wait = journal.adviceWait(execution.delivery)?.wait;
-						if (!wait)
-							throw Error("Consultation yielded without a recorded checkpoint");
-						recordProgress(
-							state,
-							execution.issue,
-							"implementation-advice-awaiting:" + wait.id,
-							"Implementation advice is running. JAM released the native lane for a compatible work card.",
-						);
-						continue;
-					}
-					if (err instanceof IntegrationLaneYield) {
-						journal.parkWorkerForIntegration(execution.delivery);
-						continue;
-					}
-					if (err instanceof NativeLaneYield) {
-						journal.yieldWorker(execution.delivery);
-						continue;
-					}
-					if (err instanceof DependencyHold) {
-						hold(execution, err, journal.dependencyEpoch());
-						continue;
-					}
-					if (err instanceof DecisionPending) {
-						pauseDecision(
-							journal.db,
-							execution.delivery,
-							execution.issue,
-							err.message,
-						);
-						continue;
-					}
-					if (
-						err instanceof PublisherSeedUnavailable ||
-						err instanceof ProfileLookupUnavailable
-					) {
-						journal.deferPublisherSeed(execution.delivery);
-						continue;
-					}
-					if (signal.aborted) return;
-					journal.finishWorker(
-						execution.delivery,
-						err instanceof Error ? err.message : "Worker dispatch failed",
-					);
-					console.error(
-						"Worker dispatch requires review",
-						topic.repository,
-						execution.issue,
-					);
-				}
+				if (structuredStage) {
+					const progress = runWorker(execution).finally(()=>structuredOwners.delete(execution.delivery));
+					structuredOwners.set(execution.delivery,{files:filesOf(execution),progress});
+					void progress.catch(error => { structuredFailure ??= error; });
+				} else await runWorker(execution);
 				continue;
 			}
 			if (
-				journal.hasIntegrationContinuation() ||
+				devLeo || journal.hasIntegrationContinuation() ||
 				!journal.hasQueuedIntake() ||
-				(await nativeLeadOccupied(state))
+				(!native?.ownsLead() && await nativeLeadOccupied(state))
 			) {
 				await delay(500);
 				continue;
 			}
-			const event = journal.next();
+			const event = journal.next(Boolean(structuredStage));
 			if (!event) {
 				await delay(500);
 				continue;
@@ -498,7 +545,7 @@ export async function consume(
 						continue;
 					}
 				}
-				const ack = await notifyLeo(
+				const ack = durableNative && native ? await native.acknowledgeIntake(event) : await notifyLeo(
 					event,
 					journal.lead(),
 					topic.cwd,
@@ -528,22 +575,85 @@ export async function consume(
 		}
 	} finally {
 		await native?.settle();
+		await Promise.allSettled([...structuredOwners.values()].map(owner=>owner.progress));
 		await validations.settle();
 	}
 }
+import { retiredRepositoryIds } from "./retired-repositories.js";
+
 async function main() {
 	const state = resolve(required("JAM_STATE_DIR"));
 	const [cmd, action, id, decision, operator, session] = process.argv.slice(2);
+	if (process.env.JAM_BOOTSTRAP_MODE === "1" && cmd !== "bootstrap")
+		throw new Error("Credentialless setup does not permit other receiver commands");
+	if (cmd === "shared-passive" && !action) {
+		await requireOwnerLock(join(state, "owner.lock"));
+		const { serveSharedPassive } = await import("./shared-app-passive.js");
+		await serveSharedPassive(state);
+		return;
+	}
+	if (cmd === "bootstrap" && !action) {
+		await requireOwnerLock(join(state, "owner.lock"));
+		const { serveBootstrap } = await import("./bootstrap-receiver.js");
+		await serveBootstrap(state);
+		return;
+	}
+  if (cmd === "record-own-pilot-succession") {
+    await requireOwnerLock(join(state,"owner.lock"));
+    if (!action || id) throw Error("Expected one private own pilot succession request");
+    if (process.env.JAM_OWN_PILOT_TRANSITION_FILE) throw Error("Stop and detach the activated pilot before maintenance");
+    const route = managedTopicBinding(state, ownPilotRepository);
+    if (!route) throw Error("Unconfigured own repository");
+    if (await nativeLeadOccupied(route.state)) throw Error("Own LEO is still occupied");
+    const exchange = required("JAM_PROFILE_EXCHANGE");
+    const brokerOwner = join(exchange,".own-pilot-owner");
+    await mkdir(brokerOwner,{mode:0o700});
+    try {
+      const journal = new Journal(join(route.state,"intake.sqlite"));
+      try {
+        const result = await recordOwnPilotTransition({...route,journal}, privateControl<SuccessionRequest>(action), exchange);
+        console.log(JSON.stringify(result));
+      } finally {
+        journal.db.close();
+      }
+    } finally {
+      await rmdir(brokerOwner);
+    }
+    return;
+  }
 	if (cmd === "review") {
 		const selector =
 			process.env.JAM_REVIEW_REPOSITORY || required("JAM_REPOSITORY");
-		const route = configuredTopics(state).find(
-			(route) => route.topic.repository === selector,
-		);
+		const route =
+			configuredTopics(state).find(
+				(route) => route.topic.repository === selector,
+			) ??
+			(action === "specification-recovery" || action === "red-recovery"
+				? managedTopicBinding(state, selector)
+				: undefined);
 		if (!route) throw new Error("Unconfigured review repository");
+    if (action === "withdraw-closed-native" || route.topic.repoId === 1456661011 && action !== "list")
+      await requireOwnerLock(join(state,"owner.lock"));
 		const journal = new Journal(join(route.state, "intake.sqlite"));
 		try {
-			if (action === "backfill" && id && /^[1-9][0-9]*$/.test(id)) {
+			if (action === "withdraw-closed-native" && id && !decision) {
+				const shared = configuredSharedConsumer();
+				const binding = shared?.byId.get(route.topic.repoId);
+				if (!shared?.cohort || binding?.name !== route.topic.repository ||
+					process.env.JAM_NATIVE_DURABLE_REPOSITORY !== route.topic.repository ||
+					shared.connection.installation !== route.topic.installation ||
+					shared.server !== serverIdentity(state) || await nativeLeadOccupied(route.state))
+					throw Error("Native withdrawal needs the installed cohort and exclusive stopped owner");
+				const read = await appReader(route.topic.repository,String(route.topic.installation));
+				const entries = await verifyClosedNativeCohort(journal,route.topic,shared.cohort,read);
+				for (const {issue} of entries) {
+					const directory = join(route.state,"assignments",String(issue));
+					if (["assignment.json","ready.json","result.json","cleanup.json"].some(name=>existsSync(join(directory,name))))
+						throw Error("Native withdrawal requires stopped pre-specification work");
+					await reconcileIssueArtifacts(route.state,route.topic,issue,true);
+				}
+				console.log(JSON.stringify({withdrawn:new NativeWorkerWaits(journal.db).retireClosedCohort(entries,id)}));
+			} else if (action === "backfill" && id && /^[1-9][0-9]*$/.test(id)) {
 				const { backfillTimeline } = await import("./reconcile-timeline.js");
 				await backfillTimeline(route, Number(id));
 			} else if (action === "list")
@@ -559,7 +669,50 @@ async function main() {
 						2,
 					),
 				);
-			else if (action === "retry-integration" && id && decision && operator)
+			else if (action === "red-recovery" && id && /^\d+$/.test(id)) {
+				const { inspectRedRetry, redRetryCommand } = await import("./development-red-retry.js");
+				const recovery = await inspectRedRetry(route.topic, route.state, journal, Number(id), process.env.JAM_DEV_RED_RECOVERY_BUILD);
+				if (!recovery) throw Error("No eligible first RED recovery");
+				console.log(JSON.stringify({issue:recovery.issue,delivery:recovery.delivery,build:recovery.build,
+					base:recovery.base,command:redRetryCommand(recovery.digest)}));
+			}
+			else if (action === "specification-recovery" && id && /^\d+$/.test(id)) {
+				const issue = Number(id);
+				const task = journal.db
+					.prepare(
+						"SELECT delivery FROM intake WHERE issue=? AND action='task' AND workerState='waiting-decision'",
+					)
+					.get(issue);
+				if (typeof task?.delivery !== "string")
+					throw Error("No waiting Development Task");
+				const { inspectDevelopmentRecovery } = await import(
+					"./development-recovery.js"
+				);
+				const recovery = await inspectDevelopmentRecovery(
+					route.topic,
+					route.state,
+					journal,
+					issue,
+					task.delivery,
+					AbortSignal.timeout(15000),
+					"prepare",
+				);
+				if (!recovery)
+					throw Error("No eligible Dev-only specification recovery");
+				console.log(
+					JSON.stringify({
+						issue,
+						repository: route.topic.repository,
+						delivery: task.delivery,
+						oldDecision: recovery.evidence,
+						previousRecipe: recovery.original.recipe.identity,
+						nextRecipe: recovery.contract.recipe.identity,
+						originalArchitectReceipt: recovery.originalReceipt,
+						command:
+							"Approve JAM-Bot specification recovery " + recovery.digest + ".",
+					}),
+				);
+			} else if (action === "retry-integration" && id && decision && operator)
 				new IntegrationQueue(journal.db).retryFailed(id, operator, decision);
 			else if (action === "resolve" && id && decision && operator && session)
 				journal.resolve(id, decision, operator, session);
@@ -584,7 +737,7 @@ async function main() {
 				journal.resolveWorker(id, decision, operator);
 			else
 				throw new Error(
-					"Expected review list, review resolve DELIVERY acked|abandon|requeue OPERATOR resume|unused, or review resolve-worker DELIVERY complete|abandon OPERATOR",
+					"Expected review list, review resolve DELIVERY acked|abandon|requeue OPERATOR resume|unused, review resolve-worker DELIVERY complete|abandon OPERATOR, or review withdraw-closed-native OPERATOR",
 				);
 		} finally {
 			journal.db.close();
@@ -593,18 +746,48 @@ async function main() {
 	}
 	if (cmd) throw new Error("Unknown service command");
 	await requireOwnerLock(join(state, "owner.lock"));
-	const secret = (
-		await readFile(required("JAM_WEBHOOK_SECRET_FILE"), "utf8")
-	).trim();
-	if (!secret) throw new Error("Missing signing secret");
+	const shared = configuredSharedConsumer();
+	const secret = shared ? "" : (await readFile(required("JAM_WEBHOOK_SECRET_FILE"), "utf8")).trim();
+	if (!shared && !secret) throw new Error("Missing signing secret");
+	if (shared && shared.server !== serverIdentity(state)) throw Error("Shared App consumer does not match installed identity");
+	const retired = retiredRepositoryIds(process.env);
 	const routes = await openTopics(state, pausedRepositories(state));
-	await restoreManagedTopics(state, routes);
+	await restoreManagedTopics(state, routes, retired);
+	if (shared && [...routes.values()].some(({ topic }) =>
+		shared.byId.get(topic.repoId)?.name !== topic.repository || shared.connection.installation !== topic.installation))
+		throw Error("Existing routes do not match the shared App consumer profile");
 	const admissions = new TaskAdmission();
+	const routedLedger = shared && new RoutedDeliveryLedger(join(state, "routed-delivery.sqlite"));
+	const routed = shared && routedLedger ? {
+		secret: shared.forwardingKey,
+		receive: createSharedOwner({
+			state, server: shared.server, connection: shared.connection, rosterVersion: shared.rosterVersion,
+			generation: 1, staticBindings: configuredTopics(state).map(binding => binding.topic),
+			placements: shared.byId, retired, secret: shared.forwardingKey,
+			ready: repo => routes.has(topicKey(shared.connection.installation, repo)),
+			verifyGrant: async scope => Boolean(await shared.mint(scope.installation, scope.repo, "read")),
+		}, routedIntake(routes, routedLedger, undefined, admissions, shared.pilot, shared.cohort)),
+	} : undefined;
 
 	const stop = new AbortController();
 	const consumers = new Set<Promise<void>>();
 	let failure: unknown;
 	let serving = false;
+  const devStages = new Map<TopicRuntime, NonNullable<Awaited<ReturnType<typeof configuredDevStage>>>>();
+  const sandboxStages = new Map<TopicRuntime, NonNullable<Awaited<ReturnType<typeof configuredSandboxStructuredStage>>>>();
+  const prepareDevStage = async (route: TopicRuntime) => {
+    const sandbox = await configuredSandboxStructuredStage(route,shared?.cohort);
+    if (sandbox) {
+      route.structuredSandbox = true;
+      sandboxStages.set(route,sandbox);
+    }
+    const stage = await configuredDevStage(route);
+    if (stage) {
+      route.devLeo = stage.binding;
+      devStages.set(route, stage);
+    }
+  };
+  for (const route of routes.values()) await prepareDevStage(route);
 	const started = new Map<
 		number,
 		{ abort: AbortController; done: Promise<void> }
@@ -616,17 +799,35 @@ async function main() {
 			signal = AbortSignal.any([abort.signal, stop.signal]);
 		const task = withoutEnvironmentAuthority(async () => {
 			verifyOwnPilotJournal(route);
-			await admissions.recover([route]);
+			if (!devStages.has(route) && !sandboxStages.has(route)) await prepareDevStage(route);
+      const devStage = devStages.get(route);
+      await admissions.recover([route]);
+			const structuredStage = sandboxStages.get(route);
+			const durable = process.env.JAM_NATIVE_DURABLE_REPOSITORY === route.topic.repository;
+			if (durable && (!shared?.cohort || !usesDependencies(route.topic) || devStage || structuredStage))
+				throw Error("Durable native work requires the matched shared cohort and dependency scope");
+			if (process.env.JAM_NATIVE_VERDICT_REPOSITORY === route.topic.repository && !durable && !structuredStage)
+				throw Error("Native verdicts require the scoped durable native lane");
+			const nativeTransport = durable ? {
+				durableReports: true,
+				start: () => PersistentNativeLead.start({ state: route.state, cwd: route.topic.cwd, signal, model: "opus", effort: "medium", durableReports: true,
+					typedOutcomes: process.env.JAM_NATIVE_TYPED_OUTCOMES === route.topic.repository }),
+			} : undefined;
 			const tasks = [
-				consume(route, signal),
+				consume(route, signal, nativeTransport, devStage, undefined, structuredStage),
 				publishTimeline(route.state, route.topic, signal),
 				deliverConnectionNotice(route, signal),
+        ...(devStage ? [consumeDevLeo(route, signal)] : []),
 			];
 			try {
 				await Promise.all(tasks);
 			} finally {
 				abort.abort();
 				await Promise.allSettled(tasks);
+        await devStage?.close();
+        await structuredStage?.close();
+        sandboxStages.delete(route);
+        devStages.delete(route);
 			}
 		}).catch((err) => {
 			if (
@@ -668,8 +869,52 @@ async function main() {
 				await writeFile(join(dir, name!), "revoked\n");
 			} else await rm(join(dir, name!), { force: true });
 		},
+		retired,
 	);
-	const grants = new InstallationGrants(state, routes, connect);
+	const readiness = new Set<number>();
+	let readyWake: Promise<void> | undefined;
+	let resendReady = false;
+	const announceSharedReady = () => {
+		if (!serving || stop.signal.aborted || !shared?.announceReady) return;
+		const announce = shared.announceReady;
+		readyWake ??= (async () => {
+			for (const { topic } of routes.values()) {
+				if (stop.signal.aborted || readiness.has(topic.repoId)) continue;
+				try {
+					await announce(topic.repoId, stop.signal);
+					if (routes.has(topicKey(topic.installation, topic.repoId))) readiness.add(topic.repoId);
+				} catch { console.error("Shared receiver readiness could not be acknowledged", topic.repoId); }
+			}
+		})().finally(() => {
+			readyWake = undefined;
+			if (resendReady) {
+				resendReady = false;
+				readiness.clear();
+				announceSharedReady();
+			}
+		});
+	};
+	const onSharedReconnect = () => {
+		if (readyWake) resendReady = true;
+		else {
+			readiness.clear();
+			announceSharedReady();
+		}
+	};
+	const fenceSharedGrants = async () => {
+		if (!shared) return;
+		const { repositories } = await shared.inventory();
+		const effective = new Set(repositories.map(repo => repo.id));
+		for (const { topic } of [...routes.values()]) {
+			if (!effective.has(topic.repoId)) {
+				readiness.delete(topic.repoId);
+				await connect.revoke(topic.installation, topic.repoId, async () => true);
+			}
+		}
+		announceSharedReady();
+	};
+	if (shared) await fenceSharedGrants();
+	const grants = shared ? undefined : new InstallationGrants(state, routes, connect, undefined, undefined, retired);
 	const management = await configuredManagement(async () => {
 		const api = await createManagement(state, routes, start, connect);
 		control = api;
@@ -693,33 +938,50 @@ async function main() {
 		admissions,
 		management,
 		grants,
+		routed,
 	);
 	await new Promise<void>((ok, fail) => {
 		server.once("error", fail);
 		server.listen(19739, "0.0.0.0", ok);
 	});
 	// Reconcile acknowledged membership changes before resuming earlier assignments.
-	while (await grants.next()) {}
+	while (await grants?.next()) {}
 	serving = true;
-	const grantWorker = grants.run(stop.signal).catch((error) => {
+	const grantWorker = grants?.run(stop.signal).catch((error) => {
 		failure = error;
 		stop.abort();
 	});
+	const sharedGrantWorker = shared && (async () => {
+		while (!stop.signal.aborted) {
+			await new Promise<void>(resolve => {
+				const finish = () => { clearTimeout(timer); stop.signal.removeEventListener("abort", finish); resolve(); };
+				const timer = setTimeout(finish, 30000);
+				stop.signal.addEventListener("abort", finish, { once: true });
+			});
+			if (stop.signal.aborted) break;
+			try { await fenceSharedGrants(); }
+			catch { console.error("Shared App grant inventory could not be reverified"); }
+		}
+	})();
 	const done = new Promise<void>((ok) =>
 		stop.signal.addEventListener("abort", () => ok(), { once: true }),
 	);
 	const shutdown = () => stop.abort();
 	process.once("SIGTERM", shutdown);
 	process.once("SIGINT", shutdown);
+	if (shared?.announceReady) process.on("SIGUSR2", onSharedReconnect);
 	try {
 		for (const route of routes.values()) start(route);
+		announceSharedReady();
 		console.log("Signed issue intake ready for", routes.size, "repositories");
 		await done;
 	} finally {
 		const closed = new Promise<void>((ok) => server.close(() => ok()));
 		server.closeIdleConnections();
-		await Promise.all([closed, grantWorker, ...consumers]);
-		grants.db.close();
+		if (shared?.announceReady) process.off("SIGUSR2", onSharedReconnect);
+		await Promise.all([closed, grantWorker, sharedGrantWorker, readyWake, ...consumers]);
+		grants?.db.close();
+		routedLedger?.close();
 		await Promise.allSettled(requests);
 		await control?.settle();
 		for (const route of routes.values()) route.journal.db.close();

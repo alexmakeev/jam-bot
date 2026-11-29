@@ -1,3 +1,5 @@
+import { StructuredLedger, sandboxStructuredLedger } from "./structured-ledger.js";
+import { NativeArtifactReports } from "./native-artifact-report.js";
 import { mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicJson, readJson } from "./storage.js";
@@ -10,8 +12,12 @@ interface Intent {
 	files: Awaited<ReturnType<typeof planRoleFiles>>;
 	tree?: string;
 	sha?: string;
+	nativeAttempt?: string;
+	structuredAttempt?: string;
 }
 export interface ImplementationCorrection {
+	nativeCorrection?: string;
+	nativeVerdicts?: import("./native-verdict.js").NativeVerdictProof[];
 	sha: string;
 	attempt: number;
 	feedback: string;
@@ -51,6 +57,7 @@ export async function implementationCommit(
 	propose: () => Promise<string>,
 	authorize: () => Promise<void>,
 	allowNoChanges = false,
+	artifactScope?: string | {state:string;delivery:string},
 ) {
 	let intent = await readJson<Intent>(path).catch(
 		(e: NodeJS.ErrnoException) => {
@@ -59,6 +66,28 @@ export async function implementationCommit(
 	);
 	tree = await realpath(tree);
 	const head = await git(tree, "rev-parse", "HEAD");
+	const nativeState = typeof artifactScope === "string" ? artifactScope : undefined;
+	const structured = typeof artifactScope === "object" ? artifactScope : undefined;
+	const withLedger = <T>(run:(ledger:StructuredLedger)=>T) => {
+		const ledger = new StructuredLedger(sandboxStructuredLedger(structured!.state));
+		try {return run(ledger);} finally {ledger.close();}
+	};
+	const withReports = <T>(run: (reports: NativeArtifactReports) => T) => {
+		const journal = new Journal(join(nativeState!, "intake.sqlite"));
+		try { return run(new NativeArtifactReports(journal.db)); }
+		finally { journal.db.close(); }
+	};
+	const complete = (record: Intent, revision: string) => {
+		if (structured) {
+			if (!record.structuredAttempt) throw Error("Implementation checkpoint lacks the original structured export");
+			withLedger(ledger=>ledger.recordApplication(issue,record.structuredAttempt!,revision,structured.delivery,record.parent));
+			return revision;
+		}
+		if (!nativeState) return revision;
+		if (!record.nativeAttempt) throw Error("Implementation checkpoint lacks the original native export");
+		withReports(reports => reports.recordApplication(issue,record.nativeAttempt!,revision));
+		return revision;
+	};
 	if (!intent) {
 		if (await git(tree, "status", "--porcelain"))
 			throw Error("Unexpected edits before developer handoff");
@@ -75,12 +104,15 @@ export async function implementationCommit(
 			}
 		}
 		const files = await planRoleFiles(tree, scope, output, allowNoChanges);
+		const nativeAttempt = nativeState ? withReports(reports => reports.findArtifact(issue,head,output)) : undefined;
+		const structuredAttempt = structured ? withLedger(ledger=>ledger.findArtifact(issue,head,output,structured.delivery)) : undefined;
 		if (!files.length) {
 			await authorize();
-			await atomicJson(path, { parent: head, files, sha: head });
-			return head;
+			const record = { parent:head,files,sha:head,nativeAttempt,structuredAttempt };
+			await atomicJson(path,record);
+			return complete(record,head);
 		}
-		intent = { parent: head, files };
+		intent = { parent: head, files, nativeAttempt, structuredAttempt };
 		await atomicJson(path, intent);
 	}
 	await authorize();
@@ -91,7 +123,7 @@ export async function implementationCommit(
 			(await git(tree, "status", "--porcelain"))
 		)
 			throw Error("Invalid evidence-only correction checkpoint");
-		return head;
+		return complete(intent,head);
 	}
 	if (
 		intent.files.some(
@@ -110,7 +142,7 @@ export async function implementationCommit(
 			throw Error(
 				"Unexpected worktree revision during implementation recovery",
 			);
-		return head;
+		return complete(intent,head);
 	}
 	const paths = await finishRoleFiles(intent.files);
 	await git(tree, "add", "--", ...paths);
@@ -129,5 +161,5 @@ export async function implementationCommit(
 	await git(tree, "commit", "-m", "Implement work card " + issue);
 	intent.sha = await git(tree, "rev-parse", "HEAD");
 	await atomicJson(path, intent);
-	return intent.sha;
+	return complete(intent,intent.sha);
 }

@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createSign } from "node:crypto";
+import { configuredSharedConsumer } from "./shared-app-consumer.js";
 
 export class GitHubRequestError extends Error {
 	constructor(
@@ -94,6 +95,12 @@ export async function installationToken(
 ) {
 	if (!installation || !/^\d+$/.test(installation))
 		throw new Error("Missing installation identity");
+	const shared = configuredSharedConsumer();
+	if (shared) {
+		const binding = shared.byName.get(repository);
+		if (!binding) throw Error("Repository is outside the installed consumer profile");
+		return shared.mint(Number(installation), binding.id, issues);
+	}
 	const result = await request(
 		"app/installations/" + installation + "/access_tokens",
 		await appJwt(),
@@ -127,6 +134,7 @@ export async function issueClient(repository: string, installation: number) {
 }
 
 export async function inspectProject(repository: string, installation: number) {
+	if (configuredSharedConsumer()) throw Error("Shared App placement requires the reviewed ownership path.");
 	const binding = await request(
 		"repos/" + repository + "/installation",
 		await appJwt(),
@@ -155,6 +163,13 @@ export async function inspectProject(repository: string, installation: number) {
 
 // An owner may discover a new installation before this server has a topic for it.
 export async function availableProjects(installation: number, page: number) {
+	const shared = configuredSharedConsumer();
+	if (shared) {
+		if (installation !== shared.connection.installation) throw Error("Unknown shared installation");
+		const inventory = await shared.inventory();
+		const projects = inventory.repositories.map(repo => ({ repoId: repo.id, sourceUri: "https://github.com/" + repo.full_name }));
+		return { total: projects.length, projects: projects.slice((page - 1) * 100, page * 100) };
+	}
 	const jwt = await appJwt();
 	const binding = await request("app/installations/" + installation, jwt);
 	if (binding.suspended_at) throw Error("Installation is suspended");
@@ -180,6 +195,12 @@ export async function availableProjects(installation: number, page: number) {
 }
 
 export async function availableInstallations(page: number) {
+	const shared = configuredSharedConsumer();
+	if (shared) {
+		if (page !== 1) return [];
+		const inventory = await shared.inventory();
+		return inventory.present ? [{ installationId: inventory.installation, account: inventory.account, suspended: inventory.suspended }] : [];
+	}
 	const result = await request(
 		"app/installations?per_page=100&page=" + page,
 		await appJwt(),
@@ -201,9 +222,10 @@ export async function publisherAccount(
 	repository: string,
 	installation: number,
 ) {
-	const app = await request("app", await appJwt());
+	const shared = configuredSharedConsumer();
+	const app = shared ? { id: shared.connection.app, slug: shared.botSlug } : await request("app", await appJwt());
 	if (
-		String(app.id) !== process.env.JAM_GITHUB_APP_ID ||
+		String(app.id) !== (shared ? String(shared.connection.app) : process.env.JAM_GITHUB_APP_ID) ||
 		typeof app.slug !== "string"
 	)
 		throw Error("Unknown publishing application");

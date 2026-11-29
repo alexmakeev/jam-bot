@@ -18,7 +18,8 @@ export type RoleFailureCategory =
 	| "harness_refusal"
 	| "missing_result"
 	| "uncertain_execution"
-	| "runtime_failure";
+	| "runtime_failure"
+	| "file_export_exhausted";
 const descriptions: Record<RoleFailureCategory, string> = {
 	harness_refusal:
 		"The harness refused or interrupted the invocation before a verified response was received.",
@@ -28,6 +29,8 @@ const descriptions: Record<RoleFailureCategory, string> = {
 		"The previous role execution may still be active; ownership requires reconciliation.",
 	runtime_failure:
 		"The role could not complete its assigned stage; saved runtime evidence requires inspection.",
+	file_export_exhausted:
+		"The file export failed validation again after one automatic correction. No edits were applied.",
 };
 const labels: Record<StageRole, string> = {
 	architect: "Architect",
@@ -51,6 +54,7 @@ export class RoleStageFailure extends Error {
 		readonly role: StageRole,
 		readonly category: RoleFailureCategory,
 		readonly localDetail: string,
+		readonly cardLocal = false,
 	) {
 		super(labels[role] + " stage stopped. " + descriptions[category]);
 		this.name = "RoleStageFailure";
@@ -58,7 +62,8 @@ export class RoleStageFailure extends Error {
 	}
 }
 
-export function reportedRuntimeBlocker(role: StageRole, output: string) {
+export function reportedRuntimeBlocker(role: StageRole, output: string, outcome?: import("./native-role-outcome.js").NativeRoleOutcome) {
+	if (outcome) return outcome.kind === "blocked" ? new RoleStageFailure(role, "runtime_failure", output.slice(0, 500), true) : undefined;
 	const [line = ""] = output.trimStart().split(/\r?\n/, 1);
 	if (/^Blocked:/i.test(line))
 		return new RoleStageFailure(role, "runtime_failure", line);
@@ -70,9 +75,9 @@ export function roleStageFailure(
 ): RoleStageFailure {
 	if (error instanceof RoleStageFailure) return error;
 	const detail = error instanceof Error ? error.message : String(error);
-	const category: RoleFailureCategory = /refus|declin|safety classifier/i.test(
-		detail,
-	)
+	const category: RoleFailureCategory = detail.startsWith("File export correction exhausted after one retry:")
+		? "file_export_exhausted"
+		: /refus|declin|safety classifier/i.test(detail)
 		? "harness_refusal"
 		: /may still be active|ownership|reconciliation|reconcile/i.test(detail)
 			? "uncertain_execution"
@@ -204,7 +209,9 @@ export async function publishRoleFailure(
 	const next =
 		incident.category === "harness_refusal"
 			? "Inspect the original harness incident and reconcile any partial execution. Record a maintainer decision before further work on this stage."
-			: "Inspect the saved runtime evidence and reconcile the last unfinished action before continuing.";
+			: incident.category === "file_export_exhausted"
+				? "Review the saved file-export validation diagnostics before authorizing another attempt."
+				: "Inspect the saved runtime evidence and reconcile the last unfinished action before continuing.";
 	const summary =
 		"❓ @" +
 		owner +

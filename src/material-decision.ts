@@ -46,24 +46,48 @@ export function decisionKey(repoId: number, issue: number, d: Decision) {
 export const decisionReply =
 	/^(Approve|Decline) JAM-Bot decision ([a-f0-9]{64})\.$/;
 export class DecisionPending extends Error {}
+type DecisionChoice = "Approve" | "Decline";
 export function prepareDecisions(db: DatabaseSync) {
 	db.exec(
-		"CREATE TABLE IF NOT EXISTS material_decisions(issue INTEGER, digest TEXT, wake INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(issue,digest))",
+		`CREATE TABLE IF NOT EXISTS material_decisions(issue INTEGER, digest TEXT, wake INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(issue,digest));
+		CREATE TABLE IF NOT EXISTS material_decision_current(issue INTEGER PRIMARY KEY, digest TEXT NOT NULL);
+		CREATE TABLE IF NOT EXISTS material_decision_wakes(issue INTEGER, digest TEXT NOT NULL, comment INTEGER NOT NULL, actor INTEGER NOT NULL, choice TEXT NOT NULL, PRIMARY KEY(issue,comment));`,
 	);
 }
-export function wakeDecision(db: DatabaseSync, issue: number, digest: string) {
+function currentDecision(db: DatabaseSync, issue: number, digest: string) {
+	return db
+		.prepare(`SELECT 1 FROM material_decision_current d JOIN intake i ON i.issue=d.issue
+		WHERE d.issue=? AND d.digest=? AND i.action='task' AND i.state='received'
+		AND i.workerState IN ('running','waiting-decision','pending')`)
+		.get(issue, digest);
+}
+
+export function wakeDecision(
+	db: DatabaseSync,
+	issue: number,
+	digest: string,
+	comment: number,
+	actor: number,
+	choice: DecisionChoice,
+) {
 	prepareDecisions(db);
 	db.exec("BEGIN IMMEDIATE");
 	try {
-		const changed = db
-			.prepare(
+		if (
+			currentDecision(db, issue, digest) &&
+			db
+				.prepare(
+					"INSERT OR IGNORE INTO material_decision_wakes(issue,digest,comment,actor,choice) VALUES(?,?,?,?,?)",
+				)
+				.run(issue, digest, comment, actor, choice).changes
+		) {
+			db.prepare(
 				"UPDATE material_decisions SET wake=wake+1 WHERE issue=? AND digest=?",
-			)
-			.run(issue, digest).changes;
-		if (changed)
+			).run(issue, digest);
 			db.prepare(
 				"UPDATE intake SET workerState='pending' WHERE issue=? AND action='task' AND workerState='waiting-decision'",
 			).run(issue);
+		}
 		db.exec("COMMIT");
 	} catch (e) {
 		db.exec("ROLLBACK");
@@ -77,7 +101,10 @@ export function pauseDecision(
 	digest: string,
 ) {
 	const waiting = db
-		.prepare(`UPDATE intake SET workerState=CASE WHEN EXISTS(SELECT 1 FROM material_decisions WHERE issue=? AND digest=? AND wake>checked)
+		.prepare(`UPDATE intake SET workerState=CASE WHEN EXISTS(
+		SELECT 1 FROM material_decisions d JOIN material_decision_current c USING(issue,digest)
+		WHERE d.issue=? AND d.digest=? AND d.wake>d.checked
+		AND EXISTS(SELECT 1 FROM material_decision_wakes w WHERE w.issue=d.issue AND w.digest=d.digest))
     THEN 'pending' ELSE 'waiting-decision' END WHERE delivery=? AND workerState='running'`)
 		.run(issue, digest, delivery);
 	if (!waiting.changes) throw Error("Decision lost worker ownership");
@@ -87,6 +114,94 @@ export type DecisionTask = Pick<
 	Intake,
 	"issue" | "actorId" | "authorId" | "authorLogin" | "title" | "body" | "kind"
 >;
+async function permitted(
+	actor: GitHubActor,
+	base: string,
+	repo: unknown,
+	read: Reader,
+) {
+	if (
+		actor?.type !== "User" ||
+		!Number.isSafeInteger(actor.id) ||
+		!actor.login?.match(/^[\w-]+$/)
+	)
+		return false;
+	let permission: Awaited<ReturnType<Reader>>;
+	try {
+		permission = await read(
+			base +
+				"/collaborators/" +
+				encodeURIComponent(actor.login) +
+				"/permission",
+		);
+	} catch (e) {
+		if (e instanceof GitHubRequestError && e.status === 404) return false;
+		throw e;
+	}
+	try {
+		checkCurrentRole(actor, repo, permission);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export async function verifyDecisionComment(
+	topic: Topic,
+	issue: number,
+	commentId: number,
+	actor: GitHubActor,
+	command: string,
+) {
+	const base = "repos/" + topic.repository;
+	const read = await appReader(topic.repository, String(topic.installation));
+	const [repo, comment] = await Promise.all([
+		read(base),
+		read(base + "/issues/comments/" + commentId),
+	]);
+	return (
+		repo.id === topic.repoId &&
+		comment.id === commentId &&
+		comment.issue_url ===
+			"https://api.github.com/" + base + "/issues/" + issue &&
+		comment.body === command &&
+		comment.user?.id === actor.id &&
+		comment.user.type === "User" &&
+		(await permitted(actor, base, repo, read))
+	);
+}
+
+export async function receiveDecisionReply(
+	topic: Topic,
+	db: DatabaseSync,
+	issue: number,
+	digest: string,
+	commentId: number,
+	actor: GitHubActor,
+	choice: DecisionChoice,
+) {
+	prepareDecisions(db);
+	if (
+		!currentDecision(db, issue, digest) ||
+		db
+			.prepare(
+				"SELECT 1 FROM material_decision_wakes WHERE issue=? AND comment=?",
+			)
+			.get(issue, commentId)
+	)
+		return;
+	if (
+		await verifyDecisionComment(
+			topic,
+			issue,
+			commentId,
+			actor,
+			choice + " JAM-Bot decision " + digest + ".",
+		)
+	)
+		wakeDecision(db, issue, digest, commentId, actor.id, choice);
+}
+
 export async function decisionEvidence(
 	topic: Topic,
 	event: DecisionTask,
@@ -98,32 +213,6 @@ export async function decisionEvidence(
 	if (repo.id !== topic.repoId)
 		throw Error("Decision repository identity changed");
 	const url = "https://api.github.com/" + base + "/issues/" + event.issue;
-	async function permitted(actor: GitHubActor) {
-		if (
-			actor?.type !== "User" ||
-			!Number.isSafeInteger(actor.id) ||
-			!actor.login?.match(/^[\w-]+$/)
-		)
-			return false;
-		let permission: Awaited<ReturnType<Reader>>;
-		try {
-			permission = await read(
-				base +
-					"/collaborators/" +
-					encodeURIComponent(actor.login) +
-					"/permission",
-			);
-		} catch (e) {
-			if (e instanceof GitHubRequestError && e.status === 404) return false;
-			throw e;
-		}
-		try {
-			checkCurrentRole(actor, repo, permission);
-			return true;
-		} catch {
-			return false;
-		}
-	}
 	// The caller verifies the locked issue still matches the signed Task event before this check.
 	const fullRequest = parseTaskCard(
 		event.title,
@@ -150,7 +239,7 @@ export async function decisionEvidence(
 			login: event.authorLogin,
 			type: "User",
 		};
-		if (await permitted(actor))
+		if (await permitted(actor, base, repo, read))
 			return { decision: "Approve", actor, source: "original Task" };
 	}
 	const digest = decisionKey(topic.repoId, event.issue, d);
@@ -169,7 +258,7 @@ export async function decisionEvidence(
 				c.issue_url === url &&
 				Number.isSafeInteger(c.id) &&
 				c.id > 0 &&
-				(await permitted(c.user))
+				(await permitted(c.user, base, repo, read))
 			)
 				latest = {
 					decision: answer[1]!,
@@ -201,6 +290,9 @@ export async function requireMaterialDecision(
 		).run(event.issue, digest);
 		db.prepare(
 			"UPDATE material_decisions SET checked=wake WHERE issue=? AND digest=?",
+		).run(event.issue, digest);
+		db.prepare(
+			"INSERT INTO material_decision_current(issue,digest) VALUES(?,?) ON CONFLICT(issue) DO UPDATE SET digest=excluded.digest",
 		).run(event.issue, digest);
 	} finally {
 		db.close();
@@ -241,5 +333,15 @@ export async function requireMaterialDecision(
 	if (evidence?.decision !== "Approve") {
 		await deps.status(topic, event.issue, "blocked");
 		throw new DecisionPending(digest);
+	}
+	const settled = new DatabaseSync(join(state, "intake.sqlite"));
+	try {
+		settled
+			.prepare(
+				"DELETE FROM material_decision_current WHERE issue=? AND digest=?",
+			)
+			.run(event.issue, digest);
+	} finally {
+		settled.close();
 	}
 }

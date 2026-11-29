@@ -1,5 +1,6 @@
 import { refreshProjectValues } from "./project-values.js";
 import {
+	DecisionPending,
 	requestedDecision,
 	requireMaterialDecision,
 } from "./material-decision.js";
@@ -24,7 +25,7 @@ import {
 	type WorkerScheduling,
 } from "./developer-profile.js";
 import { ConsultationDeferred } from "./external-advice.js";
-import { NativeRoleDeferred } from "./native-worker-wait.js";
+import { NativeRoleDeferred, nativeResumeRead } from "./native-worker-wait.js";
 import { atomicJson, readJson } from "./storage.js";
 
 export const WORKER_ACCEPTANCE_BODY =
@@ -39,8 +40,10 @@ export async function dispatchApprovedWorker(
 	lead: string,
 	scheduling?: WorkerScheduling,
 ) {
-	const approval = approvalFromEvent(event);
-	const authorize = () => validateTaskApproval(topic, event.issue, approval);
+	const approval = {...approvalFromEvent(event), ...(scheduling?.issueId ? {issueId:scheduling.issueId} : {})};
+	const { resuming } = scheduling?.nativeStage ?? {};
+	const authorize = () => nativeResumeRead(resuming, "current approval", signal,
+		() => validateTaskApproval(topic, event.issue, approval));
 	const resultDirectory = join(state, "assignments", String(event.issue));
 	const result = await readJson<{
 		kind?: string;
@@ -81,12 +84,15 @@ export async function dispatchApprovedWorker(
 			return;
 	}
 	await authorize();
-	const profile = await refreshProjectValues(topic, state, event.issue, signal);
+	const profile = await nativeResumeRead(resuming, "project values", signal,
+		() => refreshProjectValues(topic, state, event.issue, signal));
 	const decision = requestedDecision(event.body);
 	if (decision)
 		await requireMaterialDecision(topic, event, state, decision, profile);
-	await reconcileProgress(state, topic, event.issue);
-	await reconcileIssueArtifacts(state, topic, event.issue);
+	await nativeResumeRead(resuming, "timeline reconciliation", signal,
+		() => reconcileProgress(state, topic, event.issue));
+	await nativeResumeRead(resuming, "artifact reconciliation", signal,
+		() => reconcileIssueArtifacts(state, topic, event.issue));
 	const card =
 		event.body === WORKER_ACCEPTANCE_BODY
 			? undefined
@@ -168,6 +174,7 @@ export async function dispatchApprovedWorker(
 		// Status reporting can fail independently. Preserve the original cause for local review.
 		if (
 			!signal.aborted &&
+			!(error instanceof DecisionPending) &&
 			!(error instanceof ConsultationDeferred) &&
 			!(error instanceof NativeRoleDeferred) &&
 			!(error instanceof NativeLaneYield)
