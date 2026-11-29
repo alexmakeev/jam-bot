@@ -1,7 +1,7 @@
 import { FileExportValidationError } from "./role-files.js";
 import { isDeepStrictEqual } from "node:util";
 import {encodeFileOutput,fileOutputTool} from "./structured-file-output.js";
-import {encodeStageReport, stageReportProtocol, stageReportValue, type StructuredStageReport, type StructuredOutputProtocol} from "./structured-stage-report.js";
+import {encodeStageReport, stageReportProtocol, stageReportSchema, stageReportValue, type StructuredStageReport, type StructuredOutputProtocol} from "./structured-stage-report.js";
 export type StructuredFailure = "refusal" | "authentication" | "protocol";
 
 type Fields = Record<string, unknown>;
@@ -43,13 +43,16 @@ export interface StructuredOrigin {
 	output?: StructuredOutputProtocol;
 	originalTurn?: true;
 	exclusiveInput?: true;
+	fileCorrectionPaths?: readonly string[];
 }
 
 export class StructuredTurn {
 	private assistantSeen = false;
 	private response?: {id:string; anchored:boolean};
 	private commandAnchored = false;
-	private outputUse?: Fields;
+	private artifactCommandObserved = false;
+	private outputUse?: {id: string; input: Fields; schemaInvalid: boolean; boundCorrection: boolean};
+	private rejectedArtifacts = new Set<string>();
 	private done = false;
 	private failure?: StructuredTurnError;
 	report?: StructuredStageReport;
@@ -94,7 +97,9 @@ export class StructuredTurn {
 				this.reject("protocol", "assistant-model-or-parent");
 			if (row.user_message_uuids !== undefined && !this.correlated(row))
 				this.reject("protocol", "assistant-input");
-			if (this.response && message.id === this.response.id && this.correlated(row)) {
+			const original = this.correlated(row);
+			if (this.original.fileCorrectionPaths && original) this.artifactCommandObserved = true;
+			if (this.response && message.id === this.response.id && original) {
 				this.response.anchored = true;
 				this.commandAnchored = true;
 			}
@@ -102,14 +107,33 @@ export class StructuredTurn {
         for (const item of message.content) {
           const block=fields(item);
           if (block.type!=="tool_use" || block.name!==fileOutputTool) continue;
-          if (this.outputUse || typeof block.id!=="string" ||
+          if (this.outputUse || typeof block.id!== "string" || this.rejectedArtifacts.has(block.id) ||
               (row.user_message_uuid!==undefined && row.user_message_uuid!==this.original.input))
             this.reject("protocol","artifact-tool");
-          this.outputUse=fields(block.input);
+          const input = fields(block.input);
+          const schemaInvalid = this.original.fileCorrectionPaths ? this.invalidFileProposal(input) : false;
+          this.outputUse={id:block.id,input,schemaInvalid,
+            boundCorrection:this.artifactCommandObserved && row.parent_tool_use_id === null && message.content.length === 1};
         }
       }
       this.assistantSeen = true;
 			return;
+		}
+		if (row.type === "user" && this.original.fileCorrectionPaths && Array.isArray(message.content)) {
+			for (const item of message.content) {
+				const block = fields(item);
+				if (block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
+				if (this.rejectedArtifacts.has(block.tool_use_id)) this.reject("protocol","artifact-rejection-replayed");
+				if (block.tool_use_id !== this.outputUse?.id || block.is_error !== true) continue;
+				if (!this.outputUse.schemaInvalid || !this.outputUse.boundCorrection || row.parent_tool_use_id !== null || message.content.length !== 1 ||
+					message.role !== "user" || !row.tool_result_meta || typeof row.tool_result_meta !== "object" ||
+					Array.isArray(row.tool_result_meta) ||
+					((row.user_message_uuid !== undefined || row.user_message_uuids !== undefined) && !this.correlated(row)))
+					this.reject("protocol","artifact-rejection-unbound");
+				if (this.rejectedArtifacts.size === 2) this.reject("protocol","artifact-correction-exhausted");
+				this.rejectedArtifacts.add(block.tool_use_id);
+				this.outputUse = undefined;
+			}
 		}
 		if (row.type !== "result") return;
 		if (
@@ -131,7 +155,7 @@ export class StructuredTurn {
 			this.reject("protocol", !this.assistantSeen ? "result-without-assistant" : !this.correlated(row) ? "result-input" : Object.keys(fields(row.modelUsage)).join() !== this.original.model ? "result-model-usage" : "result-status");
 		this.done = true;
 		if (!this.original.output) return String(row.result);
-    if (!this.outputUse || !isDeepStrictEqual(this.outputUse,row.structured_output))
+    if (!this.outputUse || this.outputUse.schemaInvalid || !isDeepStrictEqual(this.outputUse.input,row.structured_output))
       this.reject("protocol","artifact-identity");
     let artifact = row.structured_output;
     try {
@@ -146,6 +170,20 @@ export class StructuredTurn {
         throw new FileExportValidationError(error.message, JSON.stringify(artifact));
       this.reject("protocol","artifact-shape");
     }
+	}
+
+	private invalidFileProposal(input: Fields) {
+		const report = fields(input.report);
+		for (const edits of [input.files, report.files]) {
+			if (Array.isArray(edits) && edits.some(edit =>
+				typeof fields(edit).path === "string" && !this.original.fileCorrectionPaths!.includes(String(fields(edit).path))))
+				this.reject("protocol","artifact-scope");
+		}
+		if (!input.report || typeof input.report !== "object" || Array.isArray(input.report)) return true;
+		if (report.outcome !== "files" && report.outcome !== "no_change") return false;
+		const branch = stageReportSchema.properties.report.anyOf.find(branch => fields(fields(branch.properties).outcome).const === report.outcome);
+		return Boolean(branch?.properties && (Object.keys(input).some(key => key !== "report") ||
+			Object.keys(report).some(key => !Object.hasOwn(branch.properties!,key))));
 	}
 
 	private responseSibling(row: Fields) {

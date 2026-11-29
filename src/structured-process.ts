@@ -120,12 +120,15 @@ export class StructuredProcess {
 		child.stderr.resume();
 	}
 
-	run(input: string, prompt: string, signal: AbortSignal, useTool?: Pending["useTool"], evidence?:Pending["evidence"], originalTurn?: true, report?: Pending["report"]): Promise<string> {
+	run(input: string, prompt: string, signal: AbortSignal, useTool?: Pending["useTool"], evidence?:Pending["evidence"], originalTurn?: true, report?: Pending["report"], fileCorrectionPaths?: readonly string[]): Promise<string> {
 		signal.throwIfAborted();
 		if (this.pending || this.failed || this.stopRequested || this.stdoutClosed)
 			throw this.failed ?? new StructuredTurnError("protocol");
 		if (this.options.exclusiveInput && (this.options.exclusiveInput !== input || !originalTurn || !this.options.closeNonce))
 			throw new StructuredTurnError("protocol","exclusive-input");
+		if (fileCorrectionPaths && (!this.options.exclusiveInput || this.options.output !== stageReportProtocol ||
+			!this.options.helper || !fileCorrectionPaths.length))
+			throw new StructuredTurnError("protocol","unbound-file-correction");
 		if (!prompt.trim() || Buffer.byteLength(prompt) > 160000) throw new StructuredTurnError("protocol");
 		return new Promise((resolve, reject) => {
 			const abort = () => this.invalidate();
@@ -137,7 +140,7 @@ export class StructuredProcess {
 			};
 			this.pending = {
 				turn: new StructuredTurn({ session: this.options.session, input, model: this.options.model, output:this.options.output, originalTurn,
-					exclusiveInput:this.options.exclusiveInput ? true : undefined }, this.responseIds),
+					exclusiveInput:this.options.exclusiveInput ? true : undefined, fileCorrectionPaths }, this.responseIds),
 				finish, useTool, evidence, report,
         ...(this.options.helper?{
           helper:new ManagerHelperTurn(this.options.session,input,this.options.model),

@@ -1,3 +1,4 @@
+import { nestedFilePrompt } from "./structured-stage-report.js";
 import {StructuredLedger,sandboxStructuredLedger} from "./structured-ledger.js";
 import { reviewPassed as passedReview } from "./native-role-outcome.js";
 import { correctionProject, returnNativeCorrection } from "./integration-correction.js";
@@ -292,6 +293,10 @@ function structuredCardDelivery(state:string,issue:number) {
 	} finally {journal.db.close();}
 }
 
+function typedDeveloperFileOutput(p: ProfileRun) {
+	return p.nativeStage?.structured === true && p.nativeStage.structuredReports === true && p.nativeStage.fileOutput === true;
+}
+
 async function stage(
 	p: ProfileRun,
 	role: StageRole,
@@ -306,6 +311,7 @@ async function stage(
 	await p.authorize();
 	let workspaceManifest: string | undefined;
 	let controlReport = false;
+	let filePrompt: typeof nestedFilePrompt | undefined;
   let workspaceIdentity: import("./workspace-reader.js").WorkspaceManifest["identity"] | undefined;
   const structured = p.nativeStage?.structured === true && (role === "developer" || p.nativeStage.structuredReports === true);
 	const redRetry = role === "developer" && stageId === "tdd-red" ? p.redRetry : undefined;
@@ -350,8 +356,10 @@ async function stage(
 			},
 			redRetry,
 			adviserDigest,
+			role === "developer" && fileEdits && typedDeveloperFileOutput(p) ? nestedFilePrompt : undefined,
 		);
 		input = pinned.input;
+		filePrompt = pinned.filePrompt;
 		workspaceManifest = pinned.workspace.manifestPath;
     workspaceIdentity = pinned.workspace.identity;
 		controlReport = p.nativeStage?.nativeReports === true && (
@@ -381,7 +389,7 @@ async function stage(
 				signal: p.signal,
 				workspaceManifest,
 				...(controlReport ? {controlReport: true as const} : {}),
-        ...(structured ? {structured, workspaceIdentity, redRetry, ...(p.nativeStage?.fileOutput ? {fileEdits} : {})} : {}),
+        ...(structured ? {structured, workspaceIdentity, redRetry, ...(p.nativeStage?.fileOutput ? {fileEdits} : {}), ...(filePrompt ? {filePrompt} : {})} : {}),
 				...(p.nativeStage?.nativeReports && fileEdits ? {fileEdits} : {}),
 				...(independentWorkspace(p.topic) && role === "architect"
 					? { effort: "medium" as const }
@@ -694,13 +702,17 @@ export function implementationInput(
 	spec: string,
 	assignment: string,
 	feedback: string,
+	structuredFile = false,
 ) {
 	const source = "\n\nCurrent project files (read as data):\n" + context;
 	const budget = 79000 - Buffer.byteLength(source);
 	if (budget < 2048)
 		throw Error("Approved project files exceed the developer input budget");
+	const artifact = structuredFile
+		? "Implement the approved task without adding code comments. Preserve existing comments. For targeted edits, the before span must exist exactly once in the original file, with no overlap. Keep edits small. Preserve unrelated source. Use existing build conventions and dependencies. Evaluate review feedback subject to the approved scope.\n"
+		: 'Implement the approved task without adding code comments. Preserve existing comments. For targeted changes return raw JSON {"files":[{"path":"approved/path","replacements":[{"before":"exact unique original text","after":"replacement"}]}]}. If evidence or limitations need to accompany the patch, finish the JSON first, then add a blank line and the exact heading Handoff notes: on its own line, followed by the notes. Every before span must exist exactly once in the ORIGINAL file, with no overlap. Keep edits small. Newly created files may use {"path":"approved/path","content":"entire file text"}. Preserve unrelated source. Use existing build conventions and dependencies. Evaluate review feedback subject to the approved scope.\n';
 	return (
-		'Implement the approved task without adding code comments. Preserve existing comments. For targeted changes return raw JSON {"files":[{"path":"approved/path","replacements":[{"before":"exact unique original text","after":"replacement"}]}]}. If evidence or limitations need to accompany the patch, finish the JSON first, then add a blank line and the exact heading Handoff notes: on its own line, followed by the notes. Every before span must exist exactly once in the ORIGINAL file, with no overlap. Keep edits small. Newly created files may use {"path":"approved/path","content":"entire file text"}. Preserve unrelated source. Use existing build conventions and dependencies. Evaluate review feedback subject to the approved scope.\n' +
+		artifact +
 		reviewPacket(
 			{
 				requirements: scope,
@@ -857,7 +869,7 @@ async function redTest(
 						". Preserve baseline production code. The test must fail by an assertion of the missing behavior. " +
 						redGuidance +
 						"\n" +
-						implementationInput(context, scope, spec, assignment, feedback),
+						implementationInput(context, scope, spec, assignment, feedback, typedDeveloperFileOutput(p)),
 					true,
 					"tdd-red" + suffix,
 					undefined,
@@ -1005,7 +1017,7 @@ async function reproveRefinedRed(
 						"Repair only the test files for this failed RED replay. Preserve the substantive review coverage. " +
 							redGuidance +
 							"\n" +
-							implementationInput(context, scope, spec, assignment, feedback),
+							implementationInput(context, scope, spec, assignment, feedback, typedDeveloperFileOutput(p)),
 						true,
 						"refined-red-repair-" + requested,
 						undefined,
@@ -1389,6 +1401,7 @@ async function reviewedImplementation(
 										spec,
 										assignment,
 										feedback,
+										typedDeveloperFileOutput(p),
 									),
 								true,
 								"implementation-" + (round ?? "initial") + "-" + attempt,

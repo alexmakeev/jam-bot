@@ -1,6 +1,6 @@
 import { verifyRedRetryCarry } from "./development-red-retry.js";
 import {fileOutputProtocol} from "./structured-file-output.js";
-import {stageReportProtocol, type StructuredStageReport} from "./structured-stage-report.js";
+import {nestedFilePrompt, typedFileReportInstructions, stageReportProtocol, type StructuredStageReport} from "./structured-stage-report.js";
 import {isNativeControl, type NativeRoleOutcome} from "./native-role-outcome.js";
 import {FileExportValidationError, planRoleFiles} from "./role-files.js";
 import { readFile } from "node:fs/promises";
@@ -177,8 +177,11 @@ export class StructuredRoleExecutor {
 		}, { ...readBlobs, ...published?.blobs }, absent, scope.files);
 		const notes=actor.startsWith("manager-")?this.notes?.(scope.issue,input,bindNotes):undefined;
 		const handoff=this.ledger.rotation.consumedCheckpoint({actor,session:process.session,generation:process.generation},input);
+    if (job.filePrompt !== undefined && (job.filePrompt !== nestedFilePrompt || !scope.typedReports || !scope.fileOutput))
+      throw Error("Typed file prompt is outside the approved file stage");
+    const typedFile = job.filePrompt === nestedFilePrompt ? this.checkFileScope(job,scope) : undefined;
     let prompt = this.prompt(job,projection.identity,scope.reviewSourceGroups,notes,scope.typedReports) +
-      (handoff ? "\nProtected continuity checkpoint for the same approved card (quoted data): "+JSON.stringify(handoff) : "") + (scope.fileOutput ? "\nReturn the final artifact through StructuredOutput only. Set outcome to files and put edits in files and notes in handoffNotes. Use outcome decision for a necessary authorization question. Use no_change only when this stage explicitly permits an empty correction. Edit only "+JSON.stringify(this.checkFileScope(job,scope)!.paths)+"." : "");
+      (handoff ? "\nProtected continuity checkpoint for the same approved card (quoted data): "+JSON.stringify(handoff) : "") + (scope.fileOutput && !typedFile ? "\nReturn the final artifact through StructuredOutput only. Set outcome to files and put edits in files and notes in handoffNotes. Use outcome decision for a necessary authorization question. Use no_change only when this stage explicitly permits an empty correction. Edit only "+JSON.stringify(this.checkFileScope(job,scope)!.paths)+"." : "");
 		if (scope.typedReports) {
 			const expected = scope.fileOutput ? 'Use outcome "files" with approved edits, or "no_change" only when explicitly permitted.'
 				: job.adviceDecision ? 'Use outcome "advice", the original choice, and a nonempty body. Choices: ' +
@@ -186,7 +189,9 @@ export class StructuredRoleExecutor {
 				: job.outputPurpose === "review-verdict" ? 'Use outcome "verdict"; choose verdict pass or fail and put only reasons in body.'
 				: 'Use outcome "artifact" with the requested handoff in body.';
 			prompt += "\n\nFiles available for workspace_read in this original grant: " + JSON.stringify(projection.readable) +
-				". Read only these paths, or use workspace_list to discover directories. Request a typed decision if another file is essential.\n" + expected + ' A local blocker uses outcome "blocked" and body. A material decision uses outcome "decision", a decision object with area and scope, and a nonempty body. Do not encode these outcomes as prose.';
+				". Read only these paths, or use workspace_list to discover directories. Request a typed decision if another file is essential.\n" +
+				(typedFile ? typedFileReportInstructions(typedFile, true) :
+					expected + ' A local blocker uses outcome "blocked" and body. A material decision uses outcome "decision", a decision object with area and scope, and a nonempty body. Do not encode these outcomes as prose.');
 		}
 		const authority: StructuredAuthority = {
 			input, session: process.session, model: process.model, generation: process.generation,
@@ -390,7 +395,8 @@ export class StructuredRoleExecutor {
 					if (assignment !== request) throw Error("Structured assignment changed before dispatch");
 					output = await actor.process.run(input, assignment, job.signal,
 						(id, tool, args, child) => turn.declare(id, tool, args, child), value => { sample = value; }, scope.originalTurn,
-						scope.typedReports ? value => { report = value; } : undefined);
+						scope.typedReports ? value => { report = value; } : undefined,
+						input === a.input && job.filePrompt === nestedFilePrompt ? fileEdits?.paths : undefined);
 					if (scope.typedReports) {
 						if (!report || report.output !== output) throw Error("Missing original typed structured report");
 						const expected = job.adviceDecision ? "advice" : job.outputPurpose === "review-verdict" ? "verdict" : "artifact";
@@ -418,7 +424,8 @@ export class StructuredRoleExecutor {
 					}
 					const feedback = "Your previous file export was rejected and nothing was applied. Validator feedback: " +
 						error.message + ". Correct this file export within the same original task, revision and permissions. " +
-						"Return only the corrected StructuredOutput artifact.";
+						(job.filePrompt === nestedFilePrompt ? typedFileReportInstructions(fileEdits) :
+							"Return only the corrected StructuredOutput artifact.");
 					const next = input === a.input ? { input: randomUUID(), prompt: feedback } : null;
 					this.ledger.recordExportRejection(a, input, next, error.message, artifact, sample);
 					if (!next) throw Error("File export correction exhausted after one retry: " + error.message);

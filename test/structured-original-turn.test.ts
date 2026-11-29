@@ -308,3 +308,57 @@ test("stage report schema exposes only the fields permitted by the outcome parse
 	}
 	assert.equal(encodeStageReport({outcome:"artifact",body:"architecture draft"}).output,"architecture draft");
 });
+
+test("exclusive typed files accept only bounded provider schema correction of the original proposal", async () => {
+	const {StructuredTurn}=await import("../src/structured-turn.js");
+	const origin={session:randomUUID(),input:randomUUID(),model,originalTurn:true as const,
+		exclusiveInput:true as const,output:"stage-report-v1" as const,fileCorrectionPaths:["a.ts"]};
+	const socket={session_id:origin.session,parent_tool_use_id:null};
+	const owned={...socket,user_message_uuid:origin.input,user_message_uuids:[origin.input]};
+	const valid={report:{outcome:"files",files:[{path:"a.ts",content:"updated"}]}};
+	const invalid={report:"wrong type"};
+	const extra={report:{...valid.report,unexpected:true}};
+	const tool=(id:string,input:unknown)=>({...socket,type:"assistant",message:{model,content:[{type:"tool_use",name:"StructuredOutput",id,input}]}});
+	const receipt=(id:string)=>({...socket,type:"user",tool_result_meta:{},message:{role:"user",
+		content:[{type:"tool_result",tool_use_id:id,is_error:true,content:"synthetic fixture message"}]}});
+	const result={...owned,type:"result",structured_output:valid,subtype:"success",is_error:false,stop_reason:"tool_use",
+		terminal_reason:"completed",num_turns:1,queued_turn_count:0,modelUsage:{[model]:{}},permission_denials:[]};
+	const observed={...owned,type:"assistant",message:{model,content:[]}};
+	const turn=new StructuredTurn(origin);
+	const unanchored=new StructuredTurn(origin);
+	unanchored.receive(tool("one",invalid));
+	assert.throws(()=>unanchored.receive(receipt("one")),{detail:"artifact-rejection-unbound"});
+	turn.receive(observed);
+	turn.receive(tool("one",invalid));
+	turn.receive(receipt("one"));
+	turn.receive({...socket,type:"rate_limit_event"});
+	turn.receive(tool("two",extra));
+	turn.receive(receipt("two"));
+	turn.receive(tool("three",valid));
+	assert.equal(turn.receive(result),JSON.stringify({files:valid.report.files}));
+	for (const [rows,category,detail] of [
+		[[tool("one",invalid),tool("two",valid)],"protocol","artifact-tool"],
+		[[tool("one",invalid),receipt("foreign"),tool("two",valid)],"protocol","artifact-tool"],
+		[[tool("one",invalid),{...receipt("one"),user_message_uuids:["stale"]}],"protocol","artifact-rejection-unbound"],
+		[[tool("one",invalid),{...receipt("one"),parent_tool_use_id:"child"}],"protocol","artifact-rejection-unbound"],
+		[[tool("one",invalid),{...receipt("one"),tool_result_meta:null}],"protocol","artifact-rejection-unbound"],
+		[[tool("one",invalid),{...receipt("one"),tool_result_meta:"untrusted"}],"protocol","artifact-rejection-unbound"],
+		[[tool("one",invalid),{...receipt("one"),message:{role:"assistant",content:receipt("one").message.content}}],"protocol","artifact-rejection-unbound"],
+		[[tool("one",invalid),{...receipt("one"),message:{role:"user",content:[...receipt("one").message.content,{type:"text"}]}}],"protocol","artifact-rejection-unbound"],
+		[[tool("one",invalid),receipt("one"),receipt("one")],"protocol","artifact-rejection-replayed"],
+		[[tool("one",invalid),receipt("one"),tool("one",valid)],"protocol","artifact-tool"],
+		[[tool("one",valid),receipt("one")],"protocol","artifact-rejection-unbound"],
+		[[tool("one",{report:{...extra.report,files:[{path:"foreign.ts",content:"never"}]}})],"protocol","artifact-scope"],
+		[[tool("one",invalid),receipt("one"),tool("two",extra),receipt("two"),tool("three",invalid),receipt("three")],"protocol","artifact-correction-exhausted"],
+		[[tool("one",invalid),{...receipt("one"),stop_reason:"refusal"}],"refusal",undefined],
+		[[tool("one",invalid),{...receipt("one"),api_error_status:403}],"authentication",undefined],
+	] as const) {
+		const alternate=new StructuredTurn(origin);
+		alternate.receive(observed);
+		assert.throws(()=>{for (const row of rows) alternate.receive(row);},{category,detail});
+	}
+	const legacy=new StructuredTurn({...origin,fileCorrectionPaths:undefined});
+	legacy.receive(tool("one",invalid));
+	legacy.receive(receipt("one"));
+	assert.throws(()=>legacy.receive(tool("two",valid)),{detail:"artifact-tool"});
+});

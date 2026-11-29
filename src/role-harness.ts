@@ -56,6 +56,7 @@ export interface RoleStage {
 	structured?: boolean;
 	outputPurpose?: RoleOutputPurpose;
 	fileEdits?: FileEditScope;
+	filePrompt?: typeof import("./structured-stage-report.js").nestedFilePrompt;
 	redRetry?: import("./development-red-retry.js").RedRetry;
 	effort?: "low" | "medium" | "high";
 }

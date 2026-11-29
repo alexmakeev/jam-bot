@@ -11,6 +11,8 @@ import { StructuredProcess } from "../src/structured-process.js";
 import { StructuredRoleExecutor } from "../src/structured-role-executor.js";
 import { structuredToolNames } from "../src/structured-workspace.js";
 import { StructuredWorkspaceEndpoint } from "../src/structured-workspace-endpoint.js";
+import { nestedFilePrompt } from "../src/structured-stage-report.js";
+import { implementationInput } from "../src/developer-profile.js";
 import { fileOutputProtocol } from "../src/structured-file-output.js";
 import { StructuredLedger, structuredDigest } from "../src/structured-ledger.js";
 import { implementationCommit } from "../src/implementation-checkpoint.js";
@@ -110,7 +112,9 @@ for (const mode of ["typed-planner", "planner", "shape", "exhaust", "cut", "befo
             assert.equal(rejection?.next_prompt,structuredDigest(prompt));
             assert.equal(rows("SELECT status FROM structured_turn")[0]?.status,"pending");
           }
-          const result = worker.run(id,prompt,...args);
+          const [turnSignal, useTool, evidence, originalTurn, report, correctionPaths] = args;
+          assert.deepEqual(correctionPaths, mode === "typed-planner" && id === input ? ["example.ts"] : undefined);
+          const result = worker.run(id,prompt,turnSignal,useTool,evidence,originalTurn,report);
           if (id !== input && mode === "cut") signal.abort();
           return result;
         },
@@ -132,7 +136,8 @@ for (const mode of ["typed-planner", "planner", "shape", "exhaust", "cut", "befo
       : "Original fixture";
     const job: RoleStage = {role:"developer",state:root,cwd:repo,session:"leo",issue:14,input:prompt,
       signal: mode === "provider" ? AbortSignal.timeout(95000) : signal.signal,
-      structured:true,workspaceIdentity,workspaceManifest,fileEdits:{paths:["example.ts"]}};
+      structured:true,workspaceIdentity,workspaceManifest,fileEdits:{paths:["example.ts"]},
+      ...(mode==="typed-planner"?{filePrompt:nestedFilePrompt,input:implementationInput("","","","","",true)}:{})};
     if (["typed-planner","planner","shape","provider"].includes(mode)) {
       const receipt = await stage.run(job,input);
       assert.equal(await readFile(file,"utf8"),before);
@@ -178,6 +183,15 @@ for (const mode of ["typed-planner", "planner", "shape", "exhaust", "cut", "befo
     const expected = ["typed-planner","planner","shape","exhaust","cut","refusal-retry","provider"].includes(mode) ? 2 : 1;
     assert.equal(prompts.length,expected);
     assert.equal(launches,1);
+    if (mode === "typed-planner") {
+      for (const turn of prompts) {
+        assert.match(turn.prompt, /"report":\{"outcome":"files","files":\[\{"path":"example\.ts","content":/);
+        assert.match(turn.prompt, /report must be a JSON object/);
+        assert.match(turn.prompt, /An empty correction is unavailable/);
+        assert.doesNotMatch(turn.prompt, /return raw JSON|exact heading Handoff notes/);
+      }
+      assert.match(implementationInput("","","","",""), /return raw JSON/);
+    }
     if (expected===2) {
       assert.notEqual(prompts[1]?.input,input);
       assert.match(prompts[1]!.prompt, mode==="shape" ? /files array with one to 32 edits/ : /example.ts: Replacement needs exactly one/);
