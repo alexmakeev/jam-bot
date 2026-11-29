@@ -97,8 +97,10 @@ export function sandboxCommandActor(session:string, generation:string, resumeSes
 }
 
 export async function configuredSandboxStructuredStage(runtime: TopicRuntime, pins?:readonly Pin[]) {
-	const file = process.env.JAM_SANDBOX_STRUCTURED_BINDING_FILE;
-	if (!file || runtime.topic.repository !== "alexmakeev/jam-bot-sandbox") return;
+	const test = runtime.structuredTest;
+	const file = test?.bindingFile ?? process.env.JAM_SANDBOX_STRUCTURED_BINDING_FILE;
+	if (!file || (!test && runtime.topic.repository !== "alexmakeev/jam-bot-sandbox")) return;
+	if (test) pins = [test.card];
 	if (!pins?.length) throw Error("Structured Sandbox requires the protected issue cohort");
 	if (!usesDependencies(runtime.topic) || process.env.JAM_NATIVE_TYPED_OUTCOMES!==runtime.topic.repository)
 		throw Error("Structured Sandbox requires exact typed advice and independent V2 scope");

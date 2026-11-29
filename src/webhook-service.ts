@@ -1,3 +1,5 @@
+import { readStructuredTestAdmission, testAdmissionOwns, verifyStructuredTestJournal } from "./structured-test-admission.js";
+import { inspectProject, inspectSelectedCiInstallation } from "./github-app.js";
 import { RoleStageFailure } from "./role-failure.js";
 import { PersistentNativeLead, checkNativeArtifactEffects, recoveredNativeIntake } from "./native-persistent-lead.js";
 import { consumeDevLeo } from "./dev-leo-intake.js";
@@ -750,9 +752,29 @@ async function main() {
 	const secret = shared ? "" : (await readFile(required("JAM_WEBHOOK_SECRET_FILE"), "utf8")).trim();
 	if (!shared && !secret) throw new Error("Missing signing secret");
 	if (shared && shared.server !== serverIdentity(state)) throw Error("Shared App consumer does not match installed identity");
+	const testFile = process.env.JAM_TEST_STRUCTURED_PROFILE_FILE;
+	if ((process.env.JAM_CI_ONBOARDING_SCOPE || process.env.JAM_CI_STRUCTURED_CONFIG) && !testFile)
+		throw Error("CI requires its qualified structured Test profile");
+	if (shared && testFile) throw Error("Shared routing cannot supply direct CI authority");
+	const testAdmission = testFile ? await readStructuredTestAdmission(testFile, serverIdentity(state)) : undefined;
 	const retired = retiredRepositoryIds(process.env);
-	const routes = await openTopics(state, pausedRepositories(state));
+	const ciScope = testAdmission?.scope;
+	if (ciScope) await inspectSelectedCiInstallation(ciScope);
+	const topicEnvironment = ciScope ? {
+		...process.env, JAM_REPOSITORY: ciScope.repository.full_name,
+		JAM_REPOSITORY_ID: String(ciScope.repository.id), JAM_INSTALLATION_ID: String(ciScope.installationId),
+	} : process.env;
+	const routes = await openTopics(state, pausedRepositories(state), topicEnvironment);
 	await restoreManagedTopics(state, routes, retired);
+	if (testAdmission) {
+		const { scope } = testAdmission;
+		const topicKeyValue = topicKey(scope.installationId, scope.repository.id);
+		const route = routes.get(topicKeyValue);
+		if (!route || routes.size !== 1 || !testAdmissionOwns(testAdmission, route.topic))
+			throw Error("The existing selected CI installation differs from the structured Test profile");
+		verifyStructuredTestJournal(testAdmission, route.journal.db);
+		route.structuredTest = testAdmission;
+	}
 	if (shared && [...routes.values()].some(({ topic }) =>
 		shared.byId.get(topic.repoId)?.name !== topic.repository || shared.connection.installation !== topic.installation))
 		throw Error("Existing routes do not match the shared App consumer profile");
@@ -848,7 +870,13 @@ async function main() {
 		state,
 		routes,
 		start,
-		undefined,
+		testAdmission ? async (repository, installation) => {
+			const { scope } = testAdmission;
+			if (repository !== scope.repository.full_name || installation !== scope.installationId)
+				throw Error("Topic is outside the selected CI installation");
+			await inspectSelectedCiInstallation(scope);
+			return inspectProject(repository, installation);
+		} : undefined,
 		async (route) => {
 			const worker = started.get(route.topic.repoId);
 			if (worker) {

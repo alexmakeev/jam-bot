@@ -24,6 +24,7 @@ import type { ManagementHandler } from "./management-transport.js";
 import { TaskAdmission } from "./task-admission.js";
 import { hasTaskWriteAccess, taskClass } from "./task-approval.js";
 import { usesDependencies } from "./github-dependencies.js";
+import { matchesStructuredTestCard } from "./structured-test-admission.js";
 
 type Routes = ReadonlyMap<string, TopicRuntime>;
 
@@ -153,6 +154,15 @@ async function receiveVerified(
 	const route = routes.get(topicKey(installation, repoId));
 	if (!route || data.repository.full_name !== route.topic.repository)
 		return end(403);
+	if (route.structuredTest) {
+		const test = route.structuredTest;
+		if (routed || dependencyEvent || approvalComment) return end(204);
+		if (!matchesStructuredTestCard(test, data)) {
+			if (data.issue?.id === test.card.issueId && data.sender?.id === test.scope.ownerId)
+				return end(409);
+			return end(204);
+		}
+	}
 	if (process.env.JAM_DEV_STRUCTURED_BINDING_FILE && ownDevStructuredTopic(route.topic) && !route.devLeo) return end(503);
 	if (dependencyEvent || withdrawal) {
 		if (!usesDependencies(route.topic)) return end(204);

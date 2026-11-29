@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createSign } from "node:crypto";
 import { configuredSharedConsumer } from "./shared-app-consumer.js";
+import { verifyCiInstallation } from "./github-ci-onboarding.js";
 
 export class GitHubRequestError extends Error {
 	constructor(
@@ -159,6 +160,15 @@ export async function inspectProject(repository: string, installation: number) {
 		installation,
 		accountId: Number(binding.account.id),
 	};
+}
+
+export async function inspectSelectedCiInstallation(scope: Parameters<typeof verifyCiInstallation>[0]) {
+	const jwt = await appJwt();
+	const path = "app/installations/" + scope.installationId;
+	const installation = await request(path, jwt);
+	const grant = await request(path + "/access_tokens", jwt, "POST", { permissions: { metadata: "read" } });
+	const inventory = await request("installation/repositories?per_page=100&page=1", grant.token);
+	return verifyCiInstallation(scope, installation, inventory);
 }
 
 // An owner may discover a new installation before this server has a topic for it.

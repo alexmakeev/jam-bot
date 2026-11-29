@@ -10,6 +10,7 @@ export interface TopicRuntime {
 	state: string;
 	journal: Journal;
 	structuredSandbox?: true;
+	structuredTest?: import("./structured-test-admission.js").StructuredTestAdmission;
 	devLeo?: import("./dev-structured-stage.js").DevBinding;
 }
 

@@ -1160,3 +1160,66 @@ test("signed decision webhooks requeue only verified current replies and dedupli
 		{ digest, comment: 17, actor: 10, choice: "Approve" },
 	);
 });
+
+test("direct structured Test accepts only the original signed enrolled card", async (t) => {
+	const { structuredTestContent, verifyStructuredTestJournal } = await import("../src/structured-test-admission.js");
+	const topic: Topic = {
+		repository: "alexmakeev/jam-bot-test",
+		repoId: 1457276291,
+		installation: 184211961,
+		cwd: "/isolated-test/leo",
+	};
+	const journal = new Journal(":memory:");
+	journal.start(topic);
+	const original = { title: "Verify a Test task", body: "Class: development" };
+	const input = {
+		server: randomUUID(),
+		card: { number: 99, issueId: 90099, content: structuredTestContent(original.title, original.body) },
+		bindingFile: "/run/fixture/actors.json",
+		scope: {
+			appId: 5856862, installationId: topic.installation, ownerId: 4517420,
+			repository: { id: topic.repoId, full_name: topic.repository, private: true },
+			devRepositoryIds: [1457276329], history: { freshIssues: [90099] },
+		},
+	};
+	const secret = randomUUID();
+	const api = webhook(new Map([[topicKey(topic.installation, topic.repoId), {
+		topic, state: "/isolated-test", journal, structuredSandbox: true, structuredTest: input,
+	}]]), secret, async () => true, new TaskAdmission(async () => {}));
+	await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
+	t.after(async () => {
+		await new Promise<void>(resolve => api.close(() => resolve()));
+		journal.db.close();
+	});
+	const actor = { type: "User", id: 4517420, login: "alexmakeev" };
+	const payload = {
+		action: "typed", sender: actor, repository: { id: topic.repoId, full_name: topic.repository },
+		installation: { id: topic.installation, app_id: input.scope.appId },
+		type: { name: "Task", id: 9 },
+		issue: { ...original, id: input.card.issueId, number: input.card.number, user: actor, labels: [] },
+	};
+	const send = async (value: unknown, id = randomUUID()) => {
+		const body = JSON.stringify(value);
+		return (await fetch("http://127.0.0.1:" + (api.address() as AddressInfo).port + "/github", {
+			method: "POST", body, headers: {
+				"x-hub-signature-256": "sha256=" + createHmac("sha256", secret).update(body).digest("hex"),
+				"x-github-event": "issues", "x-github-delivery": id,
+			},
+		})).status;
+	};
+	assert.equal(await send({ ...payload, sender: { ...actor, id: 6 } }), 204);
+	assert.equal(await send({ ...payload, issue: { ...payload.issue, id: 90098 } }), 204);
+	assert.equal(await send({ ...payload, issue: { ...payload.issue, body: "Changed task" } }), 409);
+	assert.equal(await send({ ...payload, installation: { ...payload.installation, app_id: 8 } }), 409);
+	assert.equal(await send({ ...payload, repository: { ...payload.repository, id: 6 } }), 403);
+	assert.deepEqual(journal.list(), []);
+	const delivery = randomUUID();
+	assert.equal(await send(payload, delivery), 202);
+	assert.equal(await send(payload, delivery), 202);
+	assert.equal(await send({ ...payload, action: "opened", issue: {...payload.issue, type:payload.type} }), 202);
+	assert.equal(journal.list().length, 1);
+	assert.equal(journal.db.prepare("select structuredLane from intake").get()?.structuredLane, 1);
+	verifyStructuredTestJournal(input, journal.db);
+	journal.db.prepare("update intake set issue=100").run();
+	assert.throws(() => verifyStructuredTestJournal(input, journal.db), /Historical work/);
+});

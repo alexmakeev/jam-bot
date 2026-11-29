@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {readProjectSource} from './runtime/project-values-reader.js';
 import {prepareIntegrationPr,verifyIntegrationPr,confirmIntegrationPublication} from './integration-pr.mjs';
 import {fetchValidationBase,overlayRedTests,verifyCandidateScope} from './git-scope.mjs';
@@ -20,14 +21,34 @@ const run = promisify(execFile);
 const root = await realpath(process.argv[2]);
 const config = JSON.parse(await readFile(process.argv[3], 'utf8'));
 const projects = projectRecipes(config);
-const scopedPublisher = config.scopedPublisher;
+const ciPublisher = config.ciPublisher;
+if (config.scopedPublisher && ciPublisher) throw Error('Publisher authority has two modes');
+const scopedPublisher = config.scopedPublisher ?? ciPublisher;
 const scopedProject = scopedPublisher && projects[scopedPublisher.scope?.repo];
+const testEnrollment = ciPublisher && await (async()=>{
+  if (typeof ciPublisher.enrollmentFile !== 'string' || !ciPublisher.enrollmentFile.startsWith('/') ||
+      await realpath(ciPublisher.enrollmentFile) !== ciPublisher.enrollmentFile)
+    throw Error('Invalid Test publisher enrollment path');
+  await regular(ciPublisher.enrollmentFile,8192);
+  const {mode,uid}=await lstat(ciPublisher.enrollmentFile);
+  if ((mode & 0o022) || ![0,process.getuid?.()].includes(uid))
+    throw Error('Unsafe Test publisher enrollment file');
+  const entry=JSON.parse(await readFile(ciPublisher.enrollmentFile,'utf8')).card;
+  if (scopedProject?.controlledIssue!==entry?.number||scopedProject?.controlledIssueId!==entry?.issueId||
+      !/^[a-f0-9]{64}$/.test(entry?.content??'')) throw Error('Test receiver and publisher enrollment differ');
+  return entry;
+})();
 let cohort;
 for (const project of Object.values(projects)) {
   const enrolled = scopedIssueCohort(project, project === scopedProject);
   if (enrolled) cohort = enrolled;
 }
-if (scopedPublisher && (!scopedPublisher.appCredential || Object.keys(projects).length !== 1 || !scopedProject ||
+if (ciPublisher && (ciPublisher.appCredential || ciPublisher.scope?.repo !== 'alexmakeev/jam-bot-test' ||
+  ciPublisher.scope?.repoId !== 1457276291 || ciPublisher.scope?.actorId !== 4517420 ||
+  ciPublisher.scope?.installationId !== 184211961 || ciPublisher.scope?.cohort !== undefined || scopedProject?.controlledCohort !== undefined ||
+  !Number.isSafeInteger(scopedProject?.controlledIssueId) || scopedProject.controlledIssueId < 1))
+  throw Error('Invalid isolated Test publisher scope');
+if (scopedPublisher && ((!ciPublisher && !scopedPublisher.appCredential) || Object.keys(projects).length !== 1 || !scopedProject ||
   scopedProject.releaseProfile?.repoId !== scopedPublisher.scope?.repoId ||
   (!cohort && (!Number.isSafeInteger(scopedProject.controlledIssue) || scopedProject.controlledIssue < 1)) ||
   scopedProject.autoDeployCalculator || scopedProject.autoDeploySum ||
@@ -106,6 +127,9 @@ async function authorizedFiles(req){
     const base='repos/'+req.repo;
     const issue=await gh(base+'/issues/'+card.issue);
     if (cohort && cohort.get(card.issue) !== issue.id) throw Error('Scoped cohort issue identity changed');
+    if (testEnrollment && (testEnrollment.issueId !== issue.id ||
+      createHash('sha256').update(JSON.stringify([issue.title, issue.body??''])).digest('hex') !== testEnrollment.content))
+      throw Error('Isolated Test issue identity or content changed');
     if(transition && req.repo===ownRepository && issue.id!==transition.issueId)throw Error('Own pilot issue identity changed');
     const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'));
     for(const path of paths)allowed.add(path);
@@ -119,6 +143,13 @@ function requiresLiveAcceptance(req){
     Array.isArray(req.cards) && req.cards.some(card=>card.issue===project.calculatorSpecCards?.staticSvg);
 }
 
+function testRequestAllowed(req){
+  return !ciPublisher || ((req.issue === undefined || req.issue === scopedProject.controlledIssue) &&
+    (req.action !== 'seed' || req.scope === undefined || req.scope === 'issue:' + scopedProject.controlledIssue) &&
+    (req.cards === undefined || (Array.isArray(req.cards) && req.cards.length === 1 &&
+      req.cards[0]?.issue === scopedProject.controlledIssue)));
+}
+
 async function execute(dir) {
   await regular(join(dir,'request.json'),3*1024*1024);
   const req=JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
@@ -126,6 +157,7 @@ async function execute(dir) {
   if (scopedPublisher && req.repo !== scopedPublisher.scope.repo) throw Error('Request is outside the scoped publisher project');
   if(!ownRequestAllowed(req))throw Error('Request outside the committed own pilot');
   if (!allowsCohortRequest(cohort, req)) throw Error('Request is outside the scoped publisher cohort');
+  if (!testRequestAllowed(req)) throw Error('Request is outside the Test work card');
   if (!/^[\w.-]+\/[\w.-]+$/.test(req.repo)) throw Error('Repository outside publisher scope');
   if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
   if(req.action==='project-profile'){
@@ -247,7 +279,7 @@ async function recoverClaim(dir,id){
   const req=JSON.parse(await readFile(claimed,'utf8'));
   if(req.brokerRequestId!==id)return;
   if (retiredRequest(req) || (scopedPublisher && req.repo !== scopedPublisher.scope.repo) ||
-      !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req)) return storeUncertain(dir);
+      !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req) || !testRequestAllowed(req)) return storeUncertain(dir);
   const staged=join(dir,'answer.tmp');
   const pending=await readFile(staged,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;});
   if(pending){
@@ -267,7 +299,7 @@ async function recoverClaim(dir,id){
     }catch(error){if(/ownership|budget exhausted/.test(error.message))return storeUncertain(dir);throw error;}
   }
   if(req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)){
-    if (cohort) await authorizedFiles(req);
+    if (cohort || ciPublisher) await authorizedFiles(req);
     const current=await gh('repos/'+req.repo+'/git/ref/heads/dev');
     if(current.object?.sha===req.sha){
       const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base=dev&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
