@@ -396,7 +396,8 @@ export class StructuredRoleExecutor {
 					output = await actor.process.run(input, assignment, job.signal,
 						(id, tool, args, child) => turn.declare(id, tool, args, child), value => { sample = value; }, scope.originalTurn,
 						scope.typedReports ? value => { report = value; } : undefined,
-						input === a.input && job.filePrompt === nestedFilePrompt ? fileEdits?.paths : undefined);
+						input === a.input && job.filePrompt === nestedFilePrompt && fileEdits
+							? {paths:fileEdits.paths,assertIdle:()=>turn.assertComplete()} : undefined);
 					if (scope.typedReports) {
 						if (!report || report.output !== output) throw Error("Missing original typed structured report");
 						const expected = job.adviceDecision ? "advice" : job.outputPurpose === "review-verdict" ? "verdict" : "artifact";

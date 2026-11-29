@@ -63,7 +63,7 @@ export function sandboxCommandActor(session:string, generation:string, resumeSes
 			async close() { liveTurn = undefined; revoked = true; },
 		},
 		process:{
-			async run(input,prompt,signal,useTool,evidence,originalTurn,report,fileCorrectionPaths) {
+			async run(input,prompt,signal,useTool,evidence,originalTurn,report,fileCorrection) {
 				if (!liveTurn || occupied || fenced || revoked || !originalTurn) throw Error("Structured actor lacks an exclusive original command");
 				const scoped = liveTurn;
 				const endpoint = new StructuredWorkspaceEndpoint();
@@ -74,7 +74,7 @@ export function sandboxCommandActor(session:string, generation:string, resumeSes
 					const mcp = await endpoint.listen(bind);
 					endpoint.open(scoped);
 					process = launch(input, closeNonce, resume, mcp, usedIdentities);
-					const result = await process.run(input,prompt,signal,useTool,evidence,originalTurn,report,fileCorrectionPaths);
+					const result = await process.run(input,prompt,signal,useTool,evidence,originalTurn,report,fileCorrection);
 					resume = true;
 					return result;
 				} catch (error) {

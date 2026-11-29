@@ -31,7 +31,9 @@ export class StructuredTurnError extends Error {
 		super({
 			refusal: "Original structured role invocation refused",
 			authentication: "Structured role authentication_failed",
-			protocol: "Original structured role turn requires reconciliation",
+			protocol: detail === "artifact-correction-exhausted"
+				? "Structured file schema validation exhausted two corrections. Original actor ownership requires reconciliation."
+				: "Original structured role turn requires reconciliation",
 		}[category]);
 	}
 }
@@ -51,13 +53,14 @@ export class StructuredTurn {
 	private response?: {id:string; anchored:boolean};
 	private commandAnchored = false;
 	private artifactCommandObserved = false;
-	private outputUse?: {id: string; input: Fields; schemaInvalid: boolean; boundCorrection: boolean};
+	private outputUse?: {id: string; input: Fields; schemaInvalid: boolean; boundCorrection: boolean; acknowledged?: true};
 	private rejectedArtifacts = new Set<string>();
 	private done = false;
 	private failure?: StructuredTurnError;
 	report?: StructuredStageReport;
 
-	constructor(readonly original: StructuredOrigin, private readonly responseIds = new Set<string>()) {}
+	constructor(readonly original: StructuredOrigin, private readonly responseIds = new Set<string>(),
+		private readonly beforeCorrection?: () => void) {}
 
 	requireToolOrigin(row: Fields) {
 		if (!this.original.originalTurn || row.type !== "assistant" || row.parent_tool_use_id) return;
@@ -110,6 +113,9 @@ export class StructuredTurn {
           if (this.outputUse || typeof block.id!== "string" || this.rejectedArtifacts.has(block.id) ||
               (row.user_message_uuid!==undefined && row.user_message_uuid!==this.original.input))
             this.reject("protocol","artifact-tool");
+          if (this.original.fileCorrectionPaths &&
+              (!block.input || typeof block.input !== "object" || Array.isArray(block.input)))
+            this.reject("protocol","artifact-tool-input");
           const input = fields(block.input);
           const schemaInvalid = this.original.fileCorrectionPaths ? this.invalidFileProposal(input) : false;
           this.outputUse={id:block.id,input,schemaInvalid,
@@ -124,13 +130,21 @@ export class StructuredTurn {
 				const block = fields(item);
 				if (block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
 				if (this.rejectedArtifacts.has(block.tool_use_id)) this.reject("protocol","artifact-rejection-replayed");
-				if (block.tool_use_id !== this.outputUse?.id || block.is_error !== true) continue;
-				if (!this.outputUse.schemaInvalid || !this.outputUse.boundCorrection || row.parent_tool_use_id !== null || message.content.length !== 1 ||
-					message.role !== "user" || !row.tool_result_meta || typeof row.tool_result_meta !== "object" ||
-					Array.isArray(row.tool_result_meta) ||
+				if (block.tool_use_id !== this.outputUse?.id) continue;
+				if (this.outputUse.acknowledged) this.reject("protocol","artifact-receipt-replayed");
+				if (row.parent_tool_use_id !== null || message.content.length !== 1 || message.role !== "user" ||
+					(block.is_error !== undefined && typeof block.is_error !== "boolean") ||
 					((row.user_message_uuid !== undefined || row.user_message_uuids !== undefined) && !this.correlated(row)))
 					this.reject("protocol","artifact-rejection-unbound");
+				if (block.is_error !== true) {
+					this.outputUse.acknowledged = true;
+					continue;
+				}
+				if (!this.outputUse.schemaInvalid || !this.outputUse.boundCorrection)
+					this.reject("protocol","artifact-rejection-unbound");
 				if (this.rejectedArtifacts.size === 2) this.reject("protocol","artifact-correction-exhausted");
+				try { this.beforeCorrection?.(); }
+				catch { this.reject("protocol","artifact-correction-pending-work"); }
 				this.rejectedArtifacts.add(block.tool_use_id);
 				this.outputUse = undefined;
 			}

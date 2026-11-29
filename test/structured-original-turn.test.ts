@@ -319,7 +319,7 @@ test("exclusive typed files accept only bounded provider schema correction of th
 	const invalid={report:"wrong type"};
 	const extra={report:{...valid.report,unexpected:true}};
 	const tool=(id:string,input:unknown)=>({...socket,type:"assistant",message:{model,content:[{type:"tool_use",name:"StructuredOutput",id,input}]}});
-	const receipt=(id:string)=>({...socket,type:"user",tool_result_meta:{},message:{role:"user",
+	const receipt=(id:string)=>({...socket,type:"user",tool_result_meta:[],message:{role:"user",
 		content:[{type:"tool_result",tool_use_id:id,is_error:true,content:"synthetic fixture message"}]}});
 	const result={...owned,type:"result",structured_output:valid,subtype:"success",is_error:false,stop_reason:"tool_use",
 		terminal_reason:"completed",num_turns:1,queued_turn_count:0,modelUsage:{[model]:{}},permission_denials:[]};
@@ -341,8 +341,10 @@ test("exclusive typed files accept only bounded provider schema correction of th
 		[[tool("one",invalid),receipt("foreign"),tool("two",valid)],"protocol","artifact-tool"],
 		[[tool("one",invalid),{...receipt("one"),user_message_uuids:["stale"]}],"protocol","artifact-rejection-unbound"],
 		[[tool("one",invalid),{...receipt("one"),parent_tool_use_id:"child"}],"protocol","artifact-rejection-unbound"],
-		[[tool("one",invalid),{...receipt("one"),tool_result_meta:null}],"protocol","artifact-rejection-unbound"],
-		[[tool("one",invalid),{...receipt("one"),tool_result_meta:"untrusted"}],"protocol","artifact-rejection-unbound"],
+		[[tool("one",null)],"protocol","artifact-tool-input"],
+		[[tool("one",[])],"protocol","artifact-tool-input"],
+		[[tool("one",invalid),{...receipt("one"),message:{role:"user",content:[{type:"tool_result",tool_use_id:"one"}]}},
+			receipt("one")],"protocol","artifact-receipt-replayed"],
 		[[tool("one",invalid),{...receipt("one"),message:{role:"assistant",content:receipt("one").message.content}}],"protocol","artifact-rejection-unbound"],
 		[[tool("one",invalid),{...receipt("one"),message:{role:"user",content:[...receipt("one").message.content,{type:"text"}]}}],"protocol","artifact-rejection-unbound"],
 		[[tool("one",invalid),receipt("one"),receipt("one")],"protocol","artifact-rejection-replayed"],
@@ -357,6 +359,23 @@ test("exclusive typed files accept only bounded provider schema correction of th
 		alternate.receive(observed);
 		assert.throws(()=>{for (const row of rows) alternate.receive(row);},{category,detail});
 	}
+	for (const metadata of [undefined, null, [], "opaque"]) {
+		const abi=new StructuredTurn(origin);
+		abi.receive(observed);
+		abi.receive(tool("one",invalid));
+		abi.receive({...receipt("one"),tool_result_meta:metadata});
+		abi.receive(tool("two",valid));
+		assert.equal(abi.receive(result),JSON.stringify({files:valid.report.files}));
+	}
+	const busy=new StructuredTurn(origin,new Set(),()=>{ throw Error("Original child or read is still outstanding"); });
+	busy.receive(observed);
+	busy.receive(tool("one",invalid));
+	assert.throws(()=>busy.receive(receipt("one")),{detail:"artifact-correction-pending-work"});
+	const {roleStageFailure}=await import("../src/role-failure.js");
+	const {StructuredTurnError}=await import("../src/structured-turn.js");
+	const exhausted=roleStageFailure("developer",new StructuredTurnError("protocol","artifact-correction-exhausted"));
+	assert.equal(exhausted.category,"uncertain_execution");
+	assert.match(exhausted.localDetail,/exhausted two corrections/);
 	const legacy=new StructuredTurn({...origin,fileCorrectionPaths:undefined});
 	legacy.receive(tool("one",invalid));
 	legacy.receive(receipt("one"));

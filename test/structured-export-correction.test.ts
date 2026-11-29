@@ -112,8 +112,8 @@ for (const mode of ["typed-planner", "planner", "shape", "exhaust", "cut", "befo
             assert.equal(rejection?.next_prompt,structuredDigest(prompt));
             assert.equal(rows("SELECT status FROM structured_turn")[0]?.status,"pending");
           }
-          const [turnSignal, useTool, evidence, originalTurn, report, correctionPaths] = args;
-          assert.deepEqual(correctionPaths, mode === "typed-planner" && id === input ? ["example.ts"] : undefined);
+          const [turnSignal, useTool, evidence, originalTurn, report, correction] = args;
+          assert.deepEqual(correction?.paths, mode === "typed-planner" && id === input ? ["example.ts"] : undefined);
           const result = worker.run(id,prompt,turnSignal,useTool,evidence,originalTurn,report);
           if (id !== input && mode === "cut") signal.abort();
           return result;
