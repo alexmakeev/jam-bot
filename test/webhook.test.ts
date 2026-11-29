@@ -1176,6 +1176,7 @@ test("direct structured Test accepts only the original signed enrolled card", as
 		server: randomUUID(),
 		card: { number: 99, issueId: 90099, content: structuredTestContent(original.title, original.body) },
 		bindingFile: "/run/fixture/actors.json",
+		readPaths: ["src/fixture.ts"],
 		scope: {
 			appId: 5856862, installationId: topic.installation, ownerId: 4517420,
 			repository: { id: topic.repoId, full_name: topic.repository, private: true },

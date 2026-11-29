@@ -15,6 +15,8 @@ const profile = z.strictObject({
 	server: z.uuid(),
 	card,
 	bindingFile: z.string().startsWith("/"),
+	readPaths: z.array(z.string().regex(/^(?:README\.md|(?:src|tests?|docs)\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+)$/))
+		.min(1).max(80).refine(paths => new Set(paths.map(path => path.toLowerCase())).size === paths.length),
 });
 export type StructuredTestAdmission = Awaited<ReturnType<typeof readStructuredTestAdmission>>;
 

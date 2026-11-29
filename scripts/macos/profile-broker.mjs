@@ -3,7 +3,7 @@ import {readProjectSource} from './runtime/project-values-reader.js';
 import {prepareIntegrationPr,verifyIntegrationPr,confirmIntegrationPublication} from './integration-pr.mjs';
 import {fetchValidationBase,overlayRedTests,verifyCandidateScope} from './git-scope.mjs';
 // Local dev publisher for explicitly selected repositories. The service only exchanges Git bundles.
-import {consultAll,selectedConsultants} from './consultants.mjs';
+import {consultAll,selectedConsultants,consultantProfiles} from './consultants.mjs';
 import {consultantWorkspace} from './consultant-workspace.mjs';
 import {recoverValidation} from './validation-recovery.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -33,10 +33,15 @@ const testEnrollment = ciPublisher && await (async()=>{
   const {mode,uid}=await lstat(ciPublisher.enrollmentFile);
   if ((mode & 0o022) || ![0,process.getuid?.()].includes(uid))
     throw Error('Unsafe Test publisher enrollment file');
-  const entry=JSON.parse(await readFile(ciPublisher.enrollmentFile,'utf8')).card;
+  const {card:entry,readPaths}=JSON.parse(await readFile(ciPublisher.enrollmentFile,'utf8'));
+  if (!Array.isArray(readPaths) || !readPaths.length || readPaths.length>80 ||
+      readPaths.some(path=>typeof path!=='string'||
+        !/^(?:README\.md|(?:src|tests?|docs)\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+)$/.test(path)) ||
+      new Set(readPaths.map(path=>path.toLowerCase())).size!==readPaths.length)
+    throw Error('Invalid approved Test baseline read paths');
   if (scopedProject?.controlledIssue!==entry?.number||scopedProject?.controlledIssueId!==entry?.issueId||
       !/^[a-f0-9]{64}$/.test(entry?.content??'')) throw Error('Test receiver and publisher enrollment differ');
-  return entry;
+  return {...entry,readPaths};
 })();
 let cohort;
 for (const project of Object.values(projects)) {
@@ -54,6 +59,15 @@ if (scopedPublisher && ((!ciPublisher && !scopedPublisher.appCredential) || Obje
   scopedProject.autoDeployCalculator || scopedProject.autoDeploySum ||
   Object.keys(config.profileReaders ?? {}).length))
   throw Error('Invalid scoped publisher project');
+for (const project of Object.values(projects)) {
+  const advisers = consultantProfiles(project.consultants);
+  if (ciPublisher && project === scopedProject) {
+    if (advisers.length !== 2 || new Set(advisers.map(profile=>profile.provider)).size !== 2 ||
+        advisers.some(profile=>profile.macCi !== true)) throw Error('Test publisher requires both isolated Mac CI advisers');
+  } else if (advisers.some(profile=>profile.macCi === true)) {
+    throw Error('Mac CI advisers cannot serve another publisher profile');
+  }
+}
 const scopedTransport = scopedPublisher
   ? await (await import('../ci-onboarding/publisher-transport.mjs')).openCiPublisher(scopedPublisher)
   : undefined;
@@ -183,7 +197,8 @@ async function execute(dir) {
     return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
   }
   if(req.action==='consult'){
-    await authorizedFiles(req);
+    if(ciPublisher && !req.workspace) throw Error('Mac CI requires a scoped consultation workspace');
+    const approved=await authorizedFiles(req);
     const providers=new Map();
     let written=Promise.resolve();
     const progress=event=>{
@@ -197,7 +212,8 @@ async function execute(dir) {
     };
     let workspace;
     try{
-      if(req.workspace){await regular(join(dir,'candidate.bundle'),32*1024*1024);workspace=await consultantWorkspace(req,join(dir,'candidate.bundle'),git);}
+      if(req.workspace){await regular(join(dir,'candidate.bundle'),32*1024*1024);workspace=await consultantWorkspace(req,join(dir,'candidate.bundle'),git,
+        testEnrollment?{baseline:testEnrollment.readPaths,approved}:undefined);}
       return await consultAll(selectedConsultants(projects[req.repo].consultants,req.only),req.phase,req.packet,undefined,progress,workspace);
     }finally{
       if(workspace){

@@ -110,6 +110,8 @@ export async function configuredSandboxStructuredStage(runtime: TopicRuntime, pi
 	const {topic,state,journal} = runtime;
 	if (config.repo !== topic.repoId || config.installation !== topic.installation)
 		throw Error("Structured Sandbox topic differs from the original actor grant");
+	if (test && JSON.stringify(config.readPaths) !== JSON.stringify(test.readPaths))
+		throw Error("Structured Test actor and adviser baseline read permissions differ");
 	if (journal.db.prepare("SELECT 1 FROM intake WHERE action='task' AND structuredLane=0 LIMIT 1").get())
 		throw Error("Structured Sandbox cannot take ownership of existing native work");
 	const cohort = new Map(pins.map(pin=>[pin.number,pin.issueId]));

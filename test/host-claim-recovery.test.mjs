@@ -24,6 +24,7 @@ async function fixture(t) {
 		"consultant-workspace.mjs",
 		"consultants.mjs",
 		"linux-adviser-runtime.mjs",
+		"ci-adviser-runtime.mjs",
 		"antigravity-consultant.mjs",
 	])
 		await cp(
@@ -79,7 +80,7 @@ test("restarted publisher commits a staged answer and preserves an uncertain adv
 	assert.equal(uncertain.ok, false);
 });
 
-test("Test publisher rejects a different enrollment and quarantines a claimed foreign-card result", async (t) => {
+test("Test publisher rejects a different enrollment and quarantines a claimed foreign-card result", {skip: process.platform !== "darwin"}, async (t) => {
 	const { dir, installed, exchange } = await fixture(t);
 	const transport = join(dir, "ci-onboarding");
 	await mkdir(transport);
@@ -94,15 +95,20 @@ test("Test publisher rejects a different enrollment and quarantines a claimed fo
 	const repo = "alexmakeev/jam-bot-test";
 	await writeFile(config, JSON.stringify({
 		projects: { [repo]: { image: "node:22", recipe: "node-strip", releaseProfile: { repoId: 1457276291 },
-			controlledIssue: 99, controlledIssueId: 90099 } },
+			controlledIssue: 99, controlledIssueId: 90099, consultants: [
+				{ name: "Codex", provider: "codex", image: "sha256:" + "a".repeat(64), volume: "jam-ci-codex-home",
+					model: "gpt-6.2-sol", effort: "low", macCi: true },
+				{ name: "Flash", provider: "antigravity", image: "sha256:" + "a".repeat(64), volume: "jam-ci-argon-home",
+					model: "gemini-3.8-flash-low", macCi: true },
+			] } },
 		ciPublisher: { enrollmentFile, scope: { repo, repoId: 1457276291, actorId: 4517420, installationId: 184211961 } },
 	}));
 	const broker = () => execFileSync(process.execPath, [join(installed, "profile-broker.mjs"), exchange, config],
 		{ timeout: 5000, stdio: "pipe" });
 	const content = "f".repeat(64);
-	await writeFile(enrollmentFile, JSON.stringify({ card: { number: 99, issueId: 90098, content } }), { mode: 0o600 });
+	await writeFile(enrollmentFile, JSON.stringify({ card: { number: 99, issueId: 90098, content }, readPaths: ["src/fixture.ts"] }), { mode: 0o600 });
 	assert.throws(broker, error => /receiver and publisher enrollment differ/.test(String(error.stderr)));
-	await writeFile(enrollmentFile, JSON.stringify({ card: { number: 99, issueId: 90099, content } }));
+	await writeFile(enrollmentFile, JSON.stringify({ card: { number: 99, issueId: 90099, content }, readPaths: ["src/fixture.ts"] }));
 	const id = "33333333-3333-4333-a333-333333333333";
 	const job = join(exchange, id);
 	await mkdir(job);

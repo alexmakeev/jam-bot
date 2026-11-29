@@ -30,6 +30,12 @@ const adviceSchema = z
 				.optional(),
 			startedAt: z.iso.datetime().optional(),
 			finishedAt: z.iso.datetime().optional(),
+			adapterLease: z.strictObject({
+				queuedAt: z.iso.datetime(),
+				acquiredAt: z.iso.datetime().optional(),
+				releasedAt: z.iso.datetime().optional(),
+				elapsedMs: z.int().nonnegative().optional(),
+			}).optional(),
 			status: z.enum(["ok", "unavailable", "error"]),
 			failure: z.enum(["auth", "quota", "network", "deadline", "refusal"]).optional(),
 			text: z.string().max(6000),
