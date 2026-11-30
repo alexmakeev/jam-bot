@@ -21,7 +21,7 @@ const server = createServer(async (request, response) => {
   try {
     if (snapshotOnly && request.method==="GET" && request.url===reviewPath) {
       response.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store"});
-      response.end('<!doctype html><output id="proof">'+marker+'</output><iframe id="candidate" title="Exact candidate" src="/"></iframe>');
+      response.end('<!doctype html><output id="proof">'+marker+'</output><iframe id="candidate" title="Exact candidate" src="/" style="position:fixed;inset:0;width:100%;height:100%;border:0"></iframe>');
       return;
     }
     const path = new URL(request.url, "http://localhost").pathname;
