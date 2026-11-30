@@ -602,6 +602,35 @@ async function main() {
 		await serveBootstrap(state);
 		return;
 	}
+	if (cmd === "stage-managed-topic-restore" || cmd === "release-managed-topic-restore") {
+		await requireOwnerLock(join(state,"owner.lock"));
+		if (!action || id || configuredTopics(state).length)
+			throw Error("Managed restore requires a dedicated stopped receiver and one protected control file");
+		const shared = configuredSharedConsumer();
+		if (!shared?.continuous || shared.byId.size!==1 || shared.server!==serverIdentity(state))
+			throw Error("Managed restore requires an installed continuous receiver identity");
+		const [binding] = shared.byId.values();
+		if (!binding || retiredRepositoryIds(process.env).has(binding.id))
+			throw Error("Managed restore needs the unretired dedicated project");
+		const settings = {
+			state, exchange:required("JAM_PROFILE_EXCHANGE"), roster:shared.rosterVersion,
+			history:shared.continuous.history,
+			scope:{
+				server:shared.server, app:shared.connection.app, account:shared.connection.account,
+				installation:shared.connection.installation, repoId:binding.id, repository:binding.name,
+				generation:binding.generation, targetBranch:shared.continuous.targetBranch,
+				defaultClass:shared.continuous.defaultClass,
+			},
+		};
+		const restore = await import("./managed-topic-restore.js");
+		const control = privateControl<unknown>(action);
+		const result = cmd === "stage-managed-topic-restore"
+			? await restore.stageManagedTopic(restore.stageTopicRestore.parse(control),settings)
+			: await restore.releaseManagedTopic(restore.releaseTopicRestore.parse(control),settings);
+		console.log(JSON.stringify(result));
+		return;
+	}
+
   if (cmd === "record-own-pilot-succession") {
     await requireOwnerLock(join(state,"owner.lock"));
     if (!action || id) throw Error("Expected one private own pilot succession request");

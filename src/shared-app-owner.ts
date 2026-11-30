@@ -2,7 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { z } from "zod";
-import { readMigrationRecord } from "./project-migration.js";
+import { readMigrationRecord, standbyRestored } from "./project-migration.js";
 
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
@@ -92,7 +92,7 @@ type OwnerOptions = {
 	ready: (repo: number) => boolean;
 };
 
-export function readSharedOwnership(options: OwnerOptions, scope: RepositoryScope): Ownership {
+export function readSharedOwnership(options: OwnerOptions, scope: RepositoryScope, includeStandby = true): Ownership {
 	if (!scopeMatches(scope, { ...options.connection, repo: scope.repo })) return { status: "indeterminate" };
 	let db: DatabaseSync | undefined;
 	try {
@@ -115,7 +115,10 @@ export function readSharedOwnership(options: OwnerOptions, scope: RepositoryScop
 			if (migration.phase==="retired")
 				return migration.drainDigest && migration.snapshotDigest ? {status:"unowned"} : {status:"indeterminate"};
 			if (migration.generation!==generation) return {status:"indeterminate"};
-			if (migration.phase!=="active") return {status:"owned",generation,ready:false};
+			if (migration.phase!=="active") return {status:"owned",generation,
+				ready: Boolean(includeStandby && expected && project && location?.paused===0 && !options.retired?.has(scope.repo) &&
+					bindings.every(row => row.installation===scope.installation && row.repository===migration.repository) &&
+					standbyRestored(db,migration))};
 		}
 		if (options.retired?.has(scope.repo)) return {status:"unowned"};
 		if (!binding) return expected || migration ? {status:"indeterminate"} : {status:"unowned"};
@@ -139,7 +142,7 @@ export function createSharedOwner(
 		const { server, scope, nonce, roster } = parsed;
 		if (server !== options.server || roster !== options.rosterVersion) throw Error("Wrong ownership receiver");
 		const identity = { server, scope, nonce, roster };
-		const read = () => readSharedOwnership(options, scope);
+		const read = () => readSharedOwnership(options, scope, parsed.kind === "lookup");
 		const claim = read();
 		if (parsed.kind === "lookup")
 			return seal(options.secret, "reply", { kind: "ownership", ...identity, ...claim });

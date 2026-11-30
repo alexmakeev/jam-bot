@@ -1,3 +1,4 @@
+import type { Topic } from "./intake-journal.js";
 import { randomUUID } from "node:crypto";
 import { join, relative } from "node:path";
 import { existsSync } from "node:fs";
@@ -175,6 +176,31 @@ export function managedTopicBinding(state: string, repository: string, includePa
 	} finally {
 		db.close();
 	}
+}
+
+// The stopped receiver's restore command has already checked the fenced project and canonical path.
+export function placeRestoredTopic(state: string, topic: Topic) {
+	const directory = join(state,"projects",repositoryName.parse(topic.repository));
+	if (topic.cwd !== join(directory,"leo")) throw Error("Restore requires the canonical managed topic directory");
+	catalog(state, db => {
+		db.exec("BEGIN IMMEDIATE");
+		try {
+			const rows = db.prepare("SELECT * FROM projects WHERE repoId=? OR repository=?").all(topic.repoId,topic.repository);
+			const location = db.prepare("SELECT * FROM project_locations WHERE repoId=?").get(topic.repoId);
+			const matches = (row: Record<string,unknown>) => row.repoId===topic.repoId &&
+				row.repository===topic.repository && row.installation===topic.installation;
+			if (rows.some(row=>!matches(row)) || (location && (!matches(location) || location.directory!==directory || location.paused!==0)))
+				throw Error("Restored repository conflicts with an existing placement");
+			db.prepare("INSERT OR IGNORE INTO projects(repoId,repository,installation) VALUES(?,?,?)")
+				.run(topic.repoId,topic.repository,topic.installation);
+			db.prepare("INSERT OR IGNORE INTO project_locations(repoId,repository,installation,directory) VALUES (?,?,?,?)")
+				.run(topic.repoId,topic.repository,topic.installation,directory);
+			db.exec("COMMIT");
+		} catch (error) {
+			db.exec("ROLLBACK");
+			throw error;
+		}
+	});
 }
 
 export async function restoreManagedTopics(

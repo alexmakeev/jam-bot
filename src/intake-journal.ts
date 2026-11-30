@@ -44,6 +44,7 @@ export interface Receipt {
 export interface Lead {
 	id: string;
 	established: boolean;
+	restoredContext?: string;
 }
 
 export function decodeIntake(row: Record<string, SQLOutputValue>): Intake {
@@ -111,6 +112,14 @@ export class Journal {
         );
         CREATE TABLE IF NOT EXISTS worker_advice_waits(delivery TEXT PRIMARY KEY, snapshot TEXT NOT NULL, resumed INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS continuous_task_enrollment(singleton INTEGER PRIMARY KEY CHECK(singleton=1), scope TEXT NOT NULL, history TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS continuous_task_archive(
+          delivery TEXT PRIMARY KEY, issue INTEGER NOT NULL UNIQUE, issueId INTEGER NOT NULL UNIQUE, sourceGeneration INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS topic_restores(
+          operation TEXT PRIMARY KEY, sourceSnapshot TEXT NOT NULL, destinationScope TEXT NOT NULL,
+          sourceScope TEXT, predecessor TEXT NOT NULL, successor TEXT NOT NULL, handoff TEXT NOT NULL,
+          record TEXT NOT NULL, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
         CREATE TABLE IF NOT EXISTS continuous_task_requests(digest TEXT PRIMARY KEY, action TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS continuous_task_withdrawals(issue INTEGER PRIMARY KEY, issueId INTEGER NOT NULL, delivery TEXT NOT NULL UNIQUE);
       `);
@@ -222,7 +231,13 @@ export class Journal {
 	lead(): Lead {
 		const row = this.db.prepare("SELECT session, established FROM topic").get();
 		if (!row) throw new Error("Missing session binding");
-		return { id: String(row.session), established: row.established === 1 };
+		const restored = row.established === 0
+			? this.db.prepare("SELECT handoff FROM topic_restores WHERE successor=?").get(row.session!)
+			: undefined;
+		return {
+			id: String(row.session), established: row.established === 1,
+			...(typeof restored?.handoff === "string" ? { restoredContext: restored.handoff } : {}),
+		};
 	}
 
 	enqueue(event: Intake, state: "admitting" | "queued" = "queued") {
@@ -259,6 +274,7 @@ export class Journal {
 				if (!Number.isSafeInteger(event.issueId) || event.issueId! <= 0 ||
 					event.continuous.delivery !== event.delivery ||
 					history.some(pin => pin.number === event.issue || pin.issueId === event.issueId || pin.delivery === event.delivery) ||
+					this.db.prepare("SELECT 1 FROM continuous_task_archive WHERE issue=? OR issueId=? OR delivery=?").get(event.issue,event.issueId!,event.delivery) ||
 					this.db.prepare("SELECT 1 FROM continuous_task_withdrawals WHERE issue=? OR issueId=?").get(event.issue,event.issueId!) ||
 					this.db.prepare("SELECT 1 FROM intake WHERE issueId=? AND issue<>?").get(event.issueId!,event.issue))
 					return;
@@ -293,7 +309,8 @@ export class Journal {
 	}
 
   approvedCard(issue: number): Intake | undefined {
-    const row = this.db.prepare("SELECT * FROM intake WHERE issue=? AND action='task' AND lockVerified=1").get(issue);
+    const row = this.db.prepare(`SELECT * FROM intake WHERE issue=? AND action='task' AND lockVerified=1
+      AND NOT EXISTS(SELECT 1 FROM continuous_task_archive WHERE issue=intake.issue)`).get(issue);
     if (row) return decodeIntake(row);
   }
 
@@ -339,6 +356,8 @@ export class Journal {
 
 	withdrawContinuousTask(issue: number, issueId: number, delivery: string) {
 		return this.transaction(() => {
+			if (this.db.prepare("SELECT 1 FROM continuous_task_archive WHERE issue=? OR issueId=?").get(issue,issueId))
+				return false;
 			const row = this.db.prepare("SELECT issueId,continuousApproval FROM intake WHERE issue=? AND action='task'").get(issue);
 			if (row && (!row.continuousApproval || row.issueId !== issueId)) return false;
 			const saved = this.db.prepare("SELECT issueId FROM continuous_task_withdrawals WHERE issue=?").get(issue);

@@ -82,7 +82,9 @@ function operationMatches(
 function verifyCards(
 	db: DatabaseSync, cards: readonly ApprovedCard[], purpose: Purpose, operation?: ContinuousBrokerRequest,
 ) {
+	const archive = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='continuous_task_archive' AND type='table'").get();
 	const rowFor = db.prepare(`SELECT * FROM intake WHERE issue=? AND action='task'
+		${archive ? "AND NOT EXISTS(SELECT 1 FROM continuous_task_archive WHERE issue=intake.issue)" : ""}
 		AND NOT EXISTS(SELECT 1 FROM continuous_task_withdrawals WHERE issue=intake.issue OR issueId=intake.issueId)`);
 	const seen = new Set<number>();
 	for (const {issue, approval} of cards) {

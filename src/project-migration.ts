@@ -88,6 +88,9 @@ function table(db: DatabaseSync) {
 	CREATE TABLE IF NOT EXISTS project_migration_operations (
 		operation TEXT PRIMARY KEY, repoId INTEGER NOT NULL, generation INTEGER NOT NULL, serverId TEXT NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS project_restore_readiness (
+		operation TEXT PRIMARY KEY, repoId INTEGER NOT NULL, snapshot TEXT NOT NULL, routerProof TEXT
+	);
 	INSERT OR IGNORE INTO project_migration_operations SELECT operation,repoId,generation,serverId FROM project_migrations`);
 }
 
@@ -95,6 +98,14 @@ export function readMigrationRecord(db: DatabaseSync, repoId: number): Migration
 	if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='project_migrations' AND type='table'").get()) return;
 	const row = db.prepare("SELECT * FROM project_migrations WHERE repoId=?").get(repoId);
 	return row ? recordSchema.parse(row) : undefined;
+}
+
+export function standbyRestored(db: DatabaseSync, record: MigrationRecord, snapshot?: string) {
+	if (record.phase!=="held" || !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='project_restore_readiness' AND type='table'").get())
+		return false;
+	const row = db.prepare("SELECT snapshot FROM project_restore_readiness WHERE operation=? AND repoId=? AND routerProof IS NULL")
+		.get(record.operation,record.repoId);
+	return Boolean(row && (!snapshot || row.snapshot===snapshot));
 }
 
 export class ProjectMigration {
@@ -168,8 +179,33 @@ export class ProjectMigration {
 		});
 	}
 
+	stageRestored(input: MigrationIdentity, snapshot: string) {
+		return this.transaction(()=>{
+			const previous = this.require(input);
+			if (previous.phase!=="held") throw Error("Restore requires an exact held destination");
+			this.db.prepare(`INSERT OR IGNORE INTO project_restore_readiness(operation,repoId,snapshot)
+				VALUES(?,?,?)`).run(input.operation,input.repoId,digest.parse(snapshot));
+			if (!standbyRestored(this.db,previous,snapshot)) throw Error("Restore readiness conflicts with an earlier snapshot");
+			return previous;
+		});
+	}
+
+	releaseRestored(input: MigrationIdentity, snapshot: string, routerProof: string) {
+		return this.transaction(()=>{
+			const previous = this.require(input);
+			const record = this.db.prepare("SELECT snapshot,routerProof FROM project_restore_readiness WHERE operation=?").get(input.operation);
+			if (previous.phase==="active" && record?.snapshot===snapshot && typeof record.routerProof==="string") return previous;
+			if (!standbyRestored(this.db,previous,snapshot)) throw Error("Release requires the exact staged destination");
+			this.db.prepare("UPDATE project_restore_readiness SET routerProof=? WHERE operation=?")
+				.run(digest.parse(routerProof),input.operation);
+			this.db.prepare("UPDATE project_migrations SET phase='active' WHERE repoId=?").run(input.repoId);
+			return this.require(input);
+		});
+	}
+
 	drain(input: MigrationIdentity, detach: () => Promise<void>, verify: () => Promise<string>) {
 		const initial=this.require(input);
+		if (standbyRestored(this.db,initial)) throw Error("Staged restore awaits confirmed router ownership");
 		if (initial.phase==="drained" || initial.phase==="retired") return Promise.resolve(initial);
 		if (initial.phase!=="held" && initial.phase!=="draining") throw Error("Migration is not held");
 		const prior=this.drains.get(input.repoId);
@@ -203,6 +239,7 @@ export class ProjectMigration {
 
 	checkResume(input: MigrationIdentity, nextGeneration: number) {
 		const record=this.require(input);
+		if (standbyRestored(this.db,record)) throw Error("Staged restore needs confirmed router ownership");
 		if (this.drains.has(input.repoId)) throw Error("Migration drain is still in progress");
 		if (record.phase==="retired" ? nextGeneration<=input.generation : nextGeneration!==input.generation)
 			throw Error("Migration resume uses the wrong ownership generation");
