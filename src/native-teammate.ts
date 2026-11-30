@@ -1,3 +1,4 @@
+import { vsemuCandidateBrowserUrl, type VsemuBrowserLease } from "./vsemu-browser-binding.js";
 // Instrumentation for the Ubuntu image's pinned Claude Code 2.1.325 Agent Teams protocol.
 import {
 	mkdir,
@@ -30,6 +31,7 @@ interface Block {
 		prompt?: string;
 		root?: string;
 		path?: string;
+		url?: string;
 		run_in_background?: boolean;
 	};
 	is_error?: boolean;
@@ -219,6 +221,7 @@ export interface TeammateJob {
 	workspaceManifest?: string;
 	workspacePin?: string;
 	browserMcp?: string;
+	browserLease?: VsemuBrowserLease;
 	effort?: "low" | "medium" | "high";
 }
 
@@ -638,6 +641,24 @@ async function boundWorkspaceEvidence(
 			(file) => file === "index.json",
 		),
 	};
+}
+
+export function nativeVsemuBrowserTools(blocks: readonly Block[], lease: VsemuBrowserLease) {
+	const url=vsemuCandidateBrowserUrl(lease.revision,lease.artifact.digest);
+	let requested: string | undefined, navigated=false, snapshot: string | undefined;
+	for (const block of blocks) {
+		if (block.type==="tool_use" && block.name==="mcp__jam_vsemu_browser__browser_navigate" &&
+			block.input?.url===url && block.id) requested=block.id;
+		if (block.type==="tool_result" && requested && block.tool_use_id===requested && !block.is_error)
+			navigated=true;
+		if (block.type==="tool_use" && navigated && block.name==="mcp__jam_vsemu_browser__browser_snapshot" &&
+			block.id) snapshot=block.id;
+		if (block.type==="tool_result" && snapshot && block.tool_use_id===snapshot && !block.is_error) {
+			const text=typeof block.content==="string" ? block.content : block.content?.map(value=>value.text).join("\n");
+			if (text?.split("\n").includes("Independent browser proof marker: "+lease.marker)) return true;
+		}
+	}
+	return false;
 }
 
 export async function nativeSharedWorkspaceEvidence(
@@ -1068,6 +1089,7 @@ async function executeNativeJob({
 	workspaceManifest,
 	workspacePin,
 	browserMcp,
+	browserLease,
 	effort,
 }: TeammateJob) {
 	const config = await realpath(
@@ -1106,9 +1128,10 @@ async function executeNativeJob({
 				"mcp__jam_workspace__workspace_search",
 			]
 		: [];
-	if (browserMcp && agentType !== "jam-integrator")
+	if ((browserMcp && (browserLease || agentType !== "jam-integrator")) ||
+		(browserLease && agentType !== "jam-integrator-workspace-v1"))
 		throw Error("Only the scoped Vsemu Integrator may receive browser tools");
-	const browserTools = browserMcp ? ["mcp__jam_vsemu_browser__browser_navigate", "mcp__jam_vsemu_browser__browser_snapshot"] : [];
+	const browserTools = browserMcp || browserLease ? ["mcp__jam_vsemu_browser__browser_navigate", "mcp__jam_vsemu_browser__browser_snapshot"] : [];
 	const tools = ["Agent", "SendMessage", ...workspaceTools, ...browserTools].join(",");
 	const agents = {
 		[agentType]: {
@@ -1154,7 +1177,7 @@ async function executeNativeJob({
 		"--teammate-mode",
 		"in-process",
 		"--strict-mcp-config",
-		...(workspaceManifest || browserMcp ? [
+		...(workspaceManifest || browserMcp || browserLease ? [
 			"--mcp-config",
 			JSON.stringify({
 				mcpServers: {
@@ -1170,6 +1193,12 @@ async function executeNativeJob({
 						},
 					} : {}),
 					...(browserMcp ? {jam_vsemu_browser: {type:"http", url:browserMcp}} : {}),
+					...(browserLease ? {jam_vsemu_browser: {
+						type:"stdio",
+						command:process.execPath,
+						args:[new URL("./vsemu-browser-mcp.js",import.meta.url).pathname],
+						env:{JAM_VSEMU_BROWSER_LEASE:JSON.stringify(browserLease)},
+					}} : {}),
 				},
 			}),
 		] : []),
@@ -1364,6 +1393,14 @@ async function executeNativeJob({
 					throw Error(
 						"Native model refused this stage; automatic fallback is not an authorized result",
 					);
+				if (browserLease) {
+					const native=await nativeSpawn(query);
+					const blocks=native?.handle===receipt.developer ? native.workerRows
+						.filter(row=>row.agentId===native.handle && row.sessionId===session && row.cwd===cwd)
+						.flatMap(row=>Array.isArray(row.message?.content)?row.message.content:[]) : [];
+					if (!nativeVsemuBrowserTools(blocks,browserLease))
+						throw Error("The original Vsemu Integrator transcript lacks successful scoped browser tools");
+				}
 				return receipt;
 			}
 			if (Date.now() >= nextStatusCheck) {

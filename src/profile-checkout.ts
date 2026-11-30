@@ -1,6 +1,7 @@
 import { atomicJson, claimJson, readJson } from "./storage.js";
 import { brokerRequestId, orderJsonFields } from "./continuous-task.js";
 import { recordContinuousTaskRequest } from "./continuous-task-ledger.js";
+import type { VsemuBrowserLease } from "./vsemu-browser-binding.js";
 import type { TaskApproval } from "./task-approval.js";
 import { execFile } from "node:child_process";
 import {
@@ -81,6 +82,7 @@ interface Request {
 	action:
 		| "project-profile"
 		| "publication-status"
+		| "candidate-browser"
 		| "seed"
 		| "test-red"
 		| "test-head"
@@ -204,6 +206,7 @@ export interface BrokerResult {
 	inspection?: WorkspaceInspection;
 	dev?: string;
 	artifact?: {digest: string; tree: string};
+	candidateBrowser?: VsemuBrowserLease;
 	tests?: string[];
 	log?: string;
 	alreadyPublished?: boolean;

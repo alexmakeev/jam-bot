@@ -34,7 +34,7 @@ for (const mode of ["0600", "0700"]) {
     await writeFile(config, "configuration");
     await writeFile(local, "unmanaged");
     await writeFile(installed, "stale");
-    for (const name of ["broker-approval.js", "continuous-task.js", "continuous-task-ledger.js", "profile-card.js", "project-values-reader.js", "vsemu-validation.js"]) {
+    for (const name of ["broker-approval.js", "continuous-task.js", "continuous-task-ledger.js", "profile-card.js", "project-values-reader.js", "vsemu-browser-binding.js", "vsemu-validation.js"]) {
       await writeFile(join(compiled, name), name);
     }
     for (let pass = 0; pass < 2; pass++) {

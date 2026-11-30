@@ -60,7 +60,7 @@ function inspectTaskLedgerPath(path: string) {
 }
 
 function integrationOperation(request: ContinuousBrokerRequest) {
-	return request.action === "test" || request.action === "publish" ||
+	return request.action === "test" || request.action === "publish" || request.action === "candidate-browser" ||
 		(request.action === "consult" && request.phase === "diagnosis");
 }
 

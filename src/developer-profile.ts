@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { callVsemuBrowser, validateVsemuBrowserLease } from "./vsemu-browser-binding.js";
 import { nestedFilePrompt } from "./structured-stage-report.js";
 import {StructuredLedger,sandboxStructuredLedger} from "./structured-ledger.js";
 import { reviewPassed as passedReview } from "./native-role-outcome.js";
@@ -2992,6 +2994,15 @@ export async function integrateReady(
 				? subject(fingerprint(await readFile(pinnedWorkspace!.manifestPath, "utf8")),
 					fingerprint(JSON.stringify([req, tested])))
 				: undefined;
+			const vsemuBrowser = await (async () => {
+				if (!usesVsemuValidation(topic)) return;
+				if (!tested.artifact || !pinnedWorkspace) throw Error("The Vsemu Integrator requires the verified candidate artifact");
+				const scoped=await exchange(store,{...req,action:"candidate-browser",
+					scope:"integrator-browser:"+batch.id+":"+randomUUID(),artifact:tested.artifact},signal);
+				if (scoped.sha!==candidate!.sha || !scoped.candidateBrowser) throw Error("Missing scoped Vsemu Integrator browser lease");
+				return {repoId:topic.repoId,repository:topic.repository,revision:candidate!.sha,artifact:tested.artifact,
+					lease:validateVsemuBrowserLease(scoped.candidateBrowser,candidate!.sha,tested.artifact)};
+			})();
 			const review = await mandatoryReview(
 				{
 					role: "integrator",
@@ -3001,6 +3012,7 @@ export async function integrateReady(
 					issue: entries[0]!.issue,
 					issues: entries.map((e) => e.issue),
 					revision: candidate.sha,
+					vsemuBrowser,
 					evidenceRound: round,
 					nativeVerdict,
 					signal,
@@ -3089,7 +3101,13 @@ export async function integrateReady(
 						);
 				},
 				reviewTransport,
-			);
+			).finally(async()=>{
+				if (vsemuBrowser) await callVsemuBrowser(vsemuBrowser.lease,"close").catch(()=>{});
+			});
+			if (vsemuBrowser && (review.browserEvidence?.revision!==vsemuBrowser.revision ||
+				review.browserEvidence?.artifact!==vsemuBrowser.artifact.digest ||
+				review.browserEvidence?.navigated!==true || review.browserEvidence?.snapshot!==true))
+				throw Error("The original native Integrator browser evidence is missing");
 			const batchPassed = passedReview(review.output, review.outcome);
 			await atomicJson(join(dir, "integrator.json"), review);
 			for (const e of entries)

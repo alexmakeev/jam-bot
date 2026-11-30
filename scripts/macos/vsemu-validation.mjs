@@ -176,15 +176,8 @@ export async function testVsemuCandidate({project,tree,files,stage,sha,base,name
     ...mount(unitReporter,"/gate/unit-reporter.mjs"),...mount(buildRunner,"/gate/vsemu-build-export.mjs")];
   const command = (params,args=[]) => [...code,...args,"--entrypoint","sh",project.image,"-c",setup,"vsemu",...params];
   const invoke = (args,maxBuffer=1024*1024) => run("docker",args,{timeout:85000,maxBuffer});
-  const verifyBrowser = async (folder,manifest) => {
-    const {stdout} = await invoke([...isolatedArgs(name+"-browser"),
-      ...mount(join(folder,"dist"),"/artifact"),...mount(join(folder,"manifest.json"),"/gate/manifest.json"),
-      ...mount(browserRunner,"/gate/vsemu-candidate-browser.mjs"),"--entrypoint","node",project.image,"/gate/vsemu-candidate-browser.mjs"]);
-    const evidence = JSON.parse(stdout);
-    if (evidence.revision !== sha || evidence.artifact !== manifest.digest ||
-        JSON.stringify(evidence.checks) !== JSON.stringify(checks)) throw Error("Vsemu Chromium evidence differs from the candidate");
-    return evidence;
-  };
+  const verifyBrowser = (folder,manifest) => runVsemuBrowser(folder,manifest,project.image,name+"-browser");
+
   try {
     let unit;
     try {
@@ -236,4 +229,25 @@ export async function confirmedVsemuArtifact(project, sha, expected) {
   const actual = await verifyVsemuArtifact(folder,sha,expected.tree);
   if (actual.digest !== expected.digest) throw Error("Confirmed Vsemu artifact differs from its reviewed digest");
   return {tree:actual.tree,digest:actual.digest};
+}
+
+export async function runVsemuBrowser(folder, manifest, image, name, {marker,signal}={}) {
+  if (!/^sha256:[a-f0-9]{64}$/.test(image) || !/^(?:jam-check-[a-f0-9-]{36}-browser|jam-vsemu-browser-[a-f0-9]{20})$/.test(name))
+    throw Error("Invalid isolated Vsemu browser identity");
+  const args=[...isolatedArgs(name),
+    ...mount(join(folder,"dist"),"/artifact"),...mount(join(folder,"manifest.json"),"/gate/manifest.json"),
+    ...mount(browserRunner,"/gate/vsemu-candidate-browser.mjs")];
+  if (marker) args.push("--env","JAM_VSEMU_REVIEW_MARKER="+marker);
+  const argv=[...args,"--entrypoint","node",image,"/gate/vsemu-candidate-browser.mjs",...(marker?["--snapshot"]:[])];
+  try {
+    const {stdout}=await run("docker",argv,{timeout:marker?35000:85000,maxBuffer:1024*1024,signal});
+    const evidence=JSON.parse(stdout);
+    if (evidence.revision!==manifest.revision || evidence.artifact!==manifest.digest ||
+        (marker ? evidence.marker!==marker || typeof evidence.view!=="string" || evidence.view.length>12000
+          : JSON.stringify(evidence.checks)!==JSON.stringify(checks)))
+      throw Error("Vsemu Chromium evidence differs from the candidate");
+    return evidence;
+  } finally {
+    await run("docker",["rm","-f",name],{timeout:10000}).catch(()=>{});
+  }
 }

@@ -254,6 +254,14 @@ async function execute(dir) {
     await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
     return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
   }
+  if (req.action==='candidate-browser') {
+    if (!vsemuProfile || !sha(req.sha) || !/^integrator-browser:[a-f0-9-]{36}:[a-f0-9-]{36}$/.test(req.scope??''))
+      throw Error('Invalid Vsemu Integrator browser request');
+    await authorizedFiles(req);
+    const {issueVsemuBrowserLease}=await import('./vsemu-browser-bridge.mjs');
+    const candidateBrowser=await issueVsemuBrowserLease({project:scopedProject,request:req});
+    return {sha:req.sha,candidateBrowser};
+  }
   if(req.action==='consult'){
     if(ciPublisher && !req.workspace) throw Error('Mac CI requires a scoped consultation workspace');
     const approved=await authorizedFiles(req);

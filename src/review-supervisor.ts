@@ -45,6 +45,7 @@ interface Checkpoint {
 	role: ReviewRole;
 	input: string;
 	verdictSubject?: string;
+	browserArtifact?: string;
 	attempts: Attempt[];
 	receipt?: Receipt;
 	failure?: string;
@@ -203,8 +204,11 @@ export async function mandatoryReview(
 		role: job.role,
 		input: job.input,
 		verdictSubject: job.nativeVerdict && nativeVerdictDigest(job.nativeVerdict),
+		...(job.vsemuBrowser ? {browserArtifact:job.vsemuBrowser.artifact.digest} : {}),
 		attempts: [],
 	};
+	if (saved.browserArtifact!==job.vsemuBrowser?.artifact.digest)
+		throw Error("Mandatory review differs from its scoped Vsemu browser artifact");
 	if (saved.session !== job.session || saved.verdictSubject !== (job.nativeVerdict && nativeVerdictDigest(job.nativeVerdict)) ||
 		(job.nativeVerdict && saved.input !== job.input))
 		throw Error("Mandatory review differs from its original identity or subject");
@@ -240,6 +244,10 @@ export async function mandatoryReview(
 			if (!isDeepStrictEqual(verified.receipt,receipt))
 				return stop("The mandatory reviewer result differs from its original dispatch");
 		} else if (await roleRefused(job, attempt)) return stop(refusal);
+		if (job.vsemuBrowser && (receipt.browserEvidence?.revision!==job.revision ||
+			receipt.browserEvidence.artifact!==job.vsemuBrowser.artifact.digest ||
+			receipt.browserEvidence.navigated!==true || receipt.browserEvidence.snapshot!==true))
+			return stop("The original Vsemu Integrator browser evidence is missing");
 		const blocker = reportedRuntimeBlocker(job.role, receipt.output, receipt.outcome);
 		if (blocker) return stop(blocker.message);
 		if (receipt.outcome?.kind === "decision") return stop("Mandatory review requires a material decision");
