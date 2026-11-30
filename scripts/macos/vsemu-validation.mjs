@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { vsemuRecipe, vsemuTestPaths, vsemuTestPath } from "./runtime/vsemu-validation.js";
@@ -133,16 +133,73 @@ function qualityLog(execution, tests) {
     lock:lockDigest, package:packageDigest});
 }
 
+function gitBlob(bytes) {
+  return createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex");
+}
+
+async function mountedFile(directory, path, bytes, mode, directories) {
+  const filename=join(directory,path);
+  const parent=dirname(filename);
+  await mkdir(parent,{recursive:true,mode:0o700});
+  await writeFile(filename,bytes,{mode:0o600,flag:"wx"});
+  await chmod(filename,mode);
+  for (let current=parent; current!==directory; current=dirname(current)) directories.add(current);
+  return filename;
+}
+
+export async function stageVsemuSourceMount(tree, executionTree, paths) {
+  if (!revision.test(executionTree)) throw Error("Invalid Vsemu validation tree");
+  const parent=dirname(tree);
+  const info=await lstat(parent);
+  if (!info.isDirectory() || info.uid!==process.getuid?.() || (info.mode & 0o077) || await realpath(parent)!==parent)
+    throw Error("Vsemu source handoff requires a private worktree parent");
+  const {stdout}=await run("git",["-c","core.hooksPath=/dev/null","ls-tree","-r","-z",executionTree],
+    {cwd:tree,maxBuffer:2*1024*1024,timeout:10000});
+  const treePaths=stdout.split("\0").filter(Boolean);
+  const expected=new Set(paths);
+  if (treePaths.length!==expected.size || paths.length!==expected.size)
+    throw Error("Vsemu source paths differ from the selected Git tree");
+  const stage=await mkdtemp(join(parent,".vsemu-input-"));
+  const directories=new Set([stage]);
+  let total=0;
+  try {
+    for (const row of treePaths) {
+      const entry=/^(100644|100755) blob ([a-f0-9]{40})\t(.+)$/s.exec(row);
+      if (!entry) throw Error("Unsupported file mode in Vsemu validation tree");
+      const [,mode,blob,path]=entry;
+      if (!expected.delete(path) || path.includes("\\") ||
+          path.split("/").some(part=>!part || [".","..",".git"].includes(part.toLowerCase())))
+        throw Error("Invalid tracked path in Vsemu validation tree");
+      const source=join(tree,path);
+      const sourceInfo=await lstat(source);
+      if (!sourceInfo.isFile() || sourceInfo.nlink!==1 || sourceInfo.uid!==process.getuid?.() ||
+          (sourceInfo.mode & 0o022) || await realpath(source)!==source ||
+          (total+=sourceInfo.size)>128*1024*1024)
+        throw Error("Unsafe tracked source in Vsemu validation tree");
+      const bytes=await readFile(source);
+      if (bytes.length!==sourceInfo.size || gitBlob(bytes)!==blob)
+        throw Error("Vsemu source bytes differ from the selected Git tree");
+      const mounted=await mountedFile(stage,path,bytes,mode==="100755"?0o755:0o644,directories);
+      if (gitBlob(await readFile(mounted))!==blob)
+        throw Error("Staged Vsemu source bytes differ from the selected Git tree");
+    }
+    for (const directory of directories) await chmod(directory,0o755);
+    return stage;
+  } catch (error) {
+    await rm(stage,{recursive:true,force:true});
+    throw error;
+  }
+}
+
 async function publishArtifact(location, output, sha, tree, verifyBrowser) {
   const stage = await mkdtemp(join(location,".candidate-"));
   try {
     const {manifest, entries} = parseVsemuArtifact(output,sha,tree);
-    for (const [path, bytes] of entries) {
-      const absolute = join(stage,"dist",path);
-      await mkdir(join(absolute,".."),{recursive:true});
-      await writeFile(absolute,bytes,{mode:0o644,flag:"wx"});
-    }
-    await writeFile(join(stage,"manifest.json"),JSON.stringify(manifest)+"\n",{mode:0o644,flag:"wx"});
+    const dist=join(stage,"dist");
+    const directories=new Set([dist]);
+    for (const [path,bytes] of entries) await mountedFile(dist,path,bytes,0o644,directories);
+    for (const directory of directories) await chmod(directory,0o755);
+    await mountedFile(stage,"manifest.json",JSON.stringify(manifest)+"\n",0o644,new Set());
     const browser = await verifyBrowser(stage,manifest);
     const destination = join(location,sha);
     try { await rename(stage,destination); }
@@ -178,8 +235,9 @@ export async function testVsemuCandidate({project,tree,files,stage,sha,base,name
     throw Error("Vsemu package or lock differs from the pinned validation image");
   const quality = qualityLog(execution,tests);
   const sourcePaths = files.filter(path=>/^(?:src|scripts)\/[a-zA-Z0-9_-]+\.(?:m?js|py)$/.test(path));
+  const mountedTree=await stageVsemuSourceMount(tree,executionTree,files);
   const code = [...isolatedArgs(name),"--env","JAM_VSEMU_SOURCES="+JSON.stringify(sourcePaths),
-    ...mount(tree,"/code"),...mount(sourceCheck,"/gate/vsemu-source-check.mjs"),
+    ...mount(mountedTree,"/code"),...mount(sourceCheck,"/gate/vsemu-source-check.mjs"),
     ...mount(policy,"/gate/vsemu-validation.js"),...mount(unitTests,"/gate/vsemu-unit-tests.mjs"),
     ...mount(unitReporter,"/gate/unit-reporter.mjs"),...mount(buildRunner,"/gate/vsemu-build-export.mjs")];
   const command = (params,args=[]) => [...code,...args,"--entrypoint","sh",project.image,"-c",setup,"vsemu",...params];
@@ -226,6 +284,7 @@ export async function testVsemuCandidate({project,tree,files,stage,sha,base,name
     throw Error("Validation failed for "+vsemuRecipe+"\n"+String(error.message).slice(-9000));
   } finally {
     await run("docker",["rm","-f",name,name+"-browser"],{timeout:10000}).catch(()=>{});
+    await rm(mountedTree,{recursive:true,force:true});
   }
 }
 

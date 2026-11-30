@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -52,6 +52,39 @@ test("Vsemu runner distinguishes the failed assertion in a plain script from mis
 	assert.throws(() => requireVsemuAssertionRed(receipt+"\n"+setup.stdout,sha,{productionRevision:base,tree}), /assertion failures/);
 	await writeFile(artifact,"import assert from 'node:assert/strict'; assert.equal(1,1);");
 	assert.equal(run().status,0);
+});
+
+test("the isolated source handoff is readable under a private umask and contains only exact Git blobs",async t=>{
+	const {root,host}=await fixture(t);
+	const {stageVsemuSourceMount}=await import(pathToFileURL(join(host,"vsemu-validation.mjs")).href);
+	const checkout=join(root,"candidate");
+	await mkdir(join(checkout,"src"),{recursive:true,mode:0o700});
+	const run=(...args:string[])=>execFileSync("git",args,{cwd:checkout,encoding:"utf8"}).trimEnd();
+	run("init","-q");
+	await writeFile(join(checkout,"src","index.js"),"export const pinned = true;\n",{mode:0o600});
+	await writeFile(join(checkout,"run.sh"),"#!/bin/sh\nexit 0\n",{mode:0o700});
+	await chmod(join(checkout,"run.sh"),0o700);
+	run("add","--","src/index.js","run.sh");
+	const gitTree=run("write-tree");
+	await writeFile(join(checkout,"untracked.txt"),"exclude");
+	await symlink("/untrusted/path",join(checkout,"ignored-link"));
+	const tracked=["run.sh","src/index.js"];
+	const umask=process.umask(0o077);
+	try {
+		const mounted=await stageVsemuSourceMount(checkout,gitTree,tracked);
+		assert.deepEqual((await readdir(mounted)).sort(),["run.sh","src"]);
+		assert.equal((await stat(mounted)).mode & 0o777,0o755);
+		assert.equal((await stat(join(mounted,"src","index.js"))).mode & 0o777,0o644);
+		assert.equal((await stat(join(mounted,"run.sh"))).mode & 0o777,0o755);
+		assert.equal(await readFile(join(mounted,"src","index.js"),"utf8"),"export const pinned = true;\n");
+		assert.equal((await stat(checkout)).mode & 0o777,0o700);
+		await assert.rejects(stageVsemuSourceMount(checkout,gitTree,[...tracked,"untracked.txt"]),/selected Git tree/);
+		await writeFile(join(checkout,"src","index.js"),"bytes different from index\n");
+		await assert.rejects(stageVsemuSourceMount(checkout,gitTree,tracked),/source bytes differ/);
+		await writeFile(join(checkout,"src","index.js"),"export const pinned = true;\n");
+		run("add","--","ignored-link");
+		await assert.rejects(stageVsemuSourceMount(checkout,run("write-tree"),[...tracked,"ignored-link"]),/Unsupported file mode/);
+	} finally { process.umask(umask); }
 });
 
 test("combined artifact evidence binds checks, exact bytes, revision, browser, and atomic activation", async t => {
