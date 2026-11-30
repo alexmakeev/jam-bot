@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { enrolledVsemuMailbox, scopedVsemuWorkspaceMailbox } from "../src/role-harness.js";
 import {
 	exactNativeTerminalSubmission,
 	nativeFollowupReceipt,
@@ -61,11 +62,13 @@ test("browser mailbox requires the original successful send in one exact machine
 	const write=(path:string,rows:unknown[])=>writeFile(path,rows.map(value=>JSON.stringify(value)).join("\n")+"\n");
 	const leads=(...copies:unknown[])=>write(prefix+".jsonl",[spawn,spawn,spawnResult,...copies]);
 	const workers=(...ack:unknown[])=>write(subagent+".jsonl",[send,send,...ack]);
-	const inspect=()=>mailboxReceipt({config,cwd,session,name,agentType,challenge,verifiedSend:"browser"});
+	const inspect=(verifiedSend:"browser"|"vsemu-workspace"="browser")=>
+		mailboxReceipt({config,cwd,session,name,agentType,challenge,verifiedSend});
 
 	await workers(sent(true));
 	await leads(copy());
 	assert.equal((await inspect())?.output,body.slice(challenge.length+1));
+	assert.equal((await inspect("vsemu-workspace"))?.output,body.slice(challenge.length+1));
 	for (const forged of [
 		copy(message,{isMeta:false}),copy(message,{isMeta:true,cwd:"/other"}),
 		copy(message,{isMeta:true,agentId:"other"}),copy(message,{isMeta:true,sessionId:"stale"}),
@@ -74,14 +77,40 @@ test("browser mailbox requires the original successful send in one exact machine
 	]) {
 		await leads(forged);
 		assert.equal(await inspect(),undefined);
+		assert.equal(await inspect("vsemu-workspace"),undefined);
 	}
 	await leads(copy(),copy());
 	await assert.rejects(inspect(),/Ambiguous native browser mailbox delivery/);
+	await assert.rejects(inspect("vsemu-workspace"),/Ambiguous native Vsemu workspace mailbox delivery/);
 	await leads(copy());
 	await workers(sent(false));
 	await assert.rejects(inspect(),/did not succeed/);
+	await assert.rejects(inspect("vsemu-workspace"),/did not succeed/);
 	await workers(sent(true,"wrong-handle"));
 	assert.equal(await inspect(),undefined);
+	assert.equal(await inspect("vsemu-workspace"),undefined);
+	await workers(sent(true));
+	await write(prefix+".jsonl",[{...spawn,cwd:"/other-actor"},spawnResult,copy()]);
+	assert.equal(await inspect("vsemu-workspace"),undefined);
+});
+
+test("verified Vsemu mailbox is confined to its installed native workspace roles", () => {
+	const topic={repoId:1448506403,repository:"alexmakeev/vsemu-ru",installation:20,cwd:"/fixture",
+		continuous:{server:"fixture",app:1,account:2,installation:20,repoId:1448506403,
+			repository:"alexmakeev/vsemu-ru",generation:2,targetBranch:"main" as const,defaultClass:"development" as const}};
+	const workspaceManifest="/fixture/manifest";
+	const vsemuMailbox=enrolledVsemuMailbox(topic,workspaceManifest);
+	assert.deepEqual(vsemuMailbox,{repoId:topic.repoId,repository:topic.repository});
+	for (const role of ["architect","assignment","developer","designer","integrator","consultant"] as const)
+		assert.equal(scopedVsemuWorkspaceMailbox({role,workspaceManifest,vsemuMailbox}),true);
+	assert.equal(enrolledVsemuMailbox({...topic,continuous:undefined},workspaceManifest),undefined);
+	assert.equal(enrolledVsemuMailbox({...topic,repository:"owner/control"},workspaceManifest),undefined);
+	assert.equal(enrolledVsemuMailbox(topic),undefined);
+	assert.throws(()=>scopedVsemuWorkspaceMailbox({role:"architect",workspaceManifest,
+		vsemuMailbox:{repoId:999,repository:topic.repository}}),/Invalid.*scope/);
+	assert.throws(()=>scopedVsemuWorkspaceMailbox({role:"architect",vsemuMailbox}),/Invalid.*scope/);
+	assert.throws(()=>scopedVsemuWorkspaceMailbox({role:"developer",workspaceManifest,vsemuMailbox,structured:true}),
+		/Invalid.*scope/);
 });
 
 test("terminal submission waits for active bracketed paste and evidence of the staged buffer", () => {

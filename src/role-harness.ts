@@ -2,7 +2,8 @@ import {
 	callVsemuBrowser, validateVsemuBrowserLease, verifyVsemuBrowserVerdict, vsemuCandidateBrowserUrl,
 	type VsemuBrowserEvidence, type VsemuBrowserLease,
 } from "./vsemu-browser-binding.js";
-import { vsemuRepositoryId } from "./vsemu-validation.js";
+import { usesVsemuValidation, vsemuRepositoryId } from "./vsemu-validation.js";
+import type { Topic } from "./intake-journal.js";
 import type {FileEditScope} from "./structured-file-output.js";
 import { profileContext } from "./project-values.js";
 import { randomUUID } from "node:crypto";
@@ -58,6 +59,7 @@ export interface RoleStage {
 	input: string;
 	signal: AbortSignal;
 	workspaceManifest?: string;
+	vsemuMailbox?: {repository: string; repoId: number};
 	vsemuBrowser?: {
 		repoId: number;
 		repository: string;
@@ -118,21 +120,27 @@ export function scopedIntegratorBrowser(role:StageRole, manifest:string|undefine
 	return validateVsemuBrowserLease(binding.lease,binding.revision,binding.artifact);
 }
 
+export function enrolledVsemuMailbox(topic: Topic, workspaceManifest?: string): RoleStage["vsemuMailbox"] {
+	return workspaceManifest && usesVsemuValidation(topic)
+		? {repository:topic.repository,repoId:topic.repoId}
+		: undefined;
+}
+
+export function scopedVsemuWorkspaceMailbox(job: Pick<RoleStage,"role"|"workspaceManifest"|"vsemuMailbox"|"structured"|"nativeVerdict">) {
+	if (!job.vsemuMailbox) return;
+	if (job.vsemuMailbox.repository!=="alexmakeev/vsemu-ru" || job.vsemuMailbox.repoId!==vsemuRepositoryId ||
+		!Object.hasOwn(responsibilities,job.role) || !job.workspaceManifest || job.structured || job.nativeVerdict)
+		throw Error("Invalid Vsemu native workspace mailbox scope");
+	return true as const;
+}
+
 export async function runRoleStage(
-	{
-		role,
-		state,
-		cwd,
-		session,
-		issue,
-		input,
-		signal,
-		workspaceManifest,
-		vsemuBrowser,
-		effort,
-	}: RoleStage,
+	job: RoleStage,
 	challenge = randomUUID(),
 ): Promise<RoleReceipt> {
+	const {role,state,cwd,session,issue,signal,vsemuBrowser,effort}=job;
+	let {input,workspaceManifest}=job;
+	const vsemuWorkspaceMailbox=scopedVsemuWorkspaceMailbox(job);
 	if (
 		!Object.hasOwn(responsibilities, role) ||
 		!Number.isSafeInteger(issue) ||
@@ -203,6 +211,7 @@ export async function runRoleStage(
 			workspaceManifest,
 			workspacePin,
 			browserLease,
+			vsemuWorkspaceMailbox,
 			effort,
 			...(workspaceManifest ? { session: challenge } : {}),
 		}),

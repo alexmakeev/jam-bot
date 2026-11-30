@@ -72,7 +72,7 @@ import {
 } from "./work-progress.js";
 import { checkpointRole } from "./role-checkpoint.js";
 import { NativeRoleDeferred, nativeResumeRead } from "./native-worker-wait.js";
-import type { StageRole } from "./role-harness.js";
+import { enrolledVsemuMailbox, type StageRole } from "./role-harness.js";
 import {
 	checkout,
 	CombinedValidationFailure,
@@ -404,6 +404,7 @@ async function stage(
 				input: text,
 				signal: p.signal,
 				workspaceManifest,
+				vsemuMailbox:enrolledVsemuMailbox(p.topic,workspaceManifest),
 				...(controlReport ? {controlReport: true as const} : {}),
         ...(structured ? {structured, workspaceIdentity, redRetry, ...(p.nativeStage?.fileOutput ? {fileEdits} : {}), ...(filePrompt ? {filePrompt} : {})} : {}),
 				...(p.nativeStage?.nativeReports && fileEdits ? {fileEdits} : {}),
@@ -1561,6 +1562,7 @@ async function reviewedImplementation(
 					signal: p.signal,
 					input: evidence.input,
 					nativeVerdict,
+					vsemuMailbox:enrolledVsemuMailbox(p.topic,workspace?.manifestPath),
 					...(workspace ? { workspaceManifest: workspace.manifestPath } : {}),
 				},
 				async (reason) =>
@@ -2411,6 +2413,7 @@ async function diagnoseIntegration(
 				issue: entries[0]!.issue,
 				signal,
 				input,
+				vsemuMailbox:enrolledVsemuMailbox(topic,workspace?.manifestPath),
 				...(native && workspace ? { nativeVerdict: {
 					...native.batch, kind,
 					evidence: fingerprint(JSON.stringify([native.failure, input, prior])),

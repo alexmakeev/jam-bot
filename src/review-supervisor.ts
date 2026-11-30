@@ -17,6 +17,7 @@ import {
 import {
 	runRoleStage,
 	nativeRoleType,
+	scopedVsemuWorkspaceMailbox,
 	type RoleStage,
 } from "./role-harness.js";
 import { reportedRuntimeBlocker, RoleStageFailure } from "./role-failure.js";
@@ -106,14 +107,15 @@ export async function observe(job: RoleStage, attempt: Attempt) {
 	const config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 	if (await roleRefused(job, attempt)) return { refused: true };
 	const name = job.role + "-" + job.issue + "-" + attempt.challenge.slice(0, 6);
+	const vsemuWorkspace=scopedVsemuWorkspaceMailbox(job);
 	const sessions = [
 		...new Set(
-			job.workspaceManifest ? [attempt.challenge, job.session] : [job.session],
+			vsemuWorkspace ? [attempt.challenge] : job.workspaceManifest ? [attempt.challenge, job.session] : [job.session],
 		),
 	];
 	const types = [
 		nativeRoleType(job.role, job.workspaceManifest),
-		...(job.workspaceManifest ? ["jam-" + job.role] : []),
+		...(job.workspaceManifest && !vsemuWorkspace ? ["jam-" + job.role] : []),
 	];
 	const receipts = [];
 	for (const session of sessions) {
@@ -125,6 +127,7 @@ export async function observe(job: RoleStage, attempt: Attempt) {
 				name,
 				challenge: attempt.challenge,
 				agentType,
+				...(vsemuWorkspace ? {verifiedSend:"vsemu-workspace" as const} : {}),
 			});
 			if (receipt) receipts.push(receipt);
 		}
