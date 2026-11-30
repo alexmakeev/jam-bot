@@ -86,7 +86,8 @@ async function requestLeoResponse<T>(turn:LeoInput,lead:Lead,cwd:string,signal:A
   const args=['--print','--verbose','--input-format','stream-json','--output-format','stream-json',
     '--model',leoModel,'--effort','medium','--json-schema',JSON.stringify(schema),'--restricted','--tools','',
     '--strict-mcp-config','--setting-sources','','--disable-slash-commands','--permission-mode','dontAsk',
-    '--settings','{"disableAllHooks":true,"switchModelsOnFlag":false}','--system-prompt',instruction,
+    '--settings','{"disableAllHooks":true,"switchModelsOnFlag":false}',
+    '--system-prompt-snapshot','off','--system-prompt',instruction,
     lead.established?'--resume':'--session-id',lead.id];
   signal.throwIfAborted();
   const ciEnvironment = ciClaudeEnvironment(process.env);
@@ -177,6 +178,8 @@ export async function notifyLeo(
 		"dontAsk",
 		"--permission-prompts",
 		"none",
+		"--system-prompt-snapshot",
+		"off",
 		"--system-prompt",
 		system,
 		lead.established ? "--resume" : "--session-id",
