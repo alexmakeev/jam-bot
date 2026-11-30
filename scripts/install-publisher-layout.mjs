@@ -20,6 +20,7 @@ const hostModules = [
   "own-management-smoke.mjs",
   "profile-broker.mjs",
   "profile-recipes.mjs",
+  "receiver-exchange.mjs",
   "static-quality.mjs",
   "unit-reporter.mjs",
   "validation-recovery.mjs",

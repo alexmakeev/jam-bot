@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, chown, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -67,8 +67,11 @@ test("installed Vsemu broker requires durable publication and live current main 
 	recordContinuousTaskRequest(join(state,"intake.sqlite"),publication);
 	const activation={...publication,action:"activate-vsemu-dev"};
 	const receiverUid=process.getuid?.()===0 ? 1000 : undefined;
+	const hostTmp=join(root,"publisher-tmp");
+	await mkdir(hostTmp,{mode:0o700});
 	if (receiverUid) {
 		await chmod(state,0o700);
+		await chown(exchange,receiverUid,receiverUid);
 		for (const path of [dev,join(dev,"releases","baseline")]) await chown(path,receiverUid,receiverUid);
 		for (const path of [state,...["intake.sqlite","intake.sqlite-wal","intake.sqlite-shm"].map(name=>join(state,name))])
 			await chown(path,receiverUid,receiverUid);
@@ -107,18 +110,31 @@ test("installed Vsemu broker requires durable publication and live current main 
 		scopedPublisher:{targetBranch:"main",scope:{repo:scope.repository,repoId:scope.repoId,actorId:scope.account},
 			appCredential:{reference:{provider:"github-app",app:scope.app,installation:scope.installation,
 				account:scope.account,repo:scope.repoId,generation:scope.generation}},
-			continuous:{server:scope.server,defaultClass:scope.defaultClass,journalPath:join(state,"intake.sqlite"),trustedReceiverUid:receiverUid}},
+			continuous:{server:scope.server,defaultClass:scope.defaultClass,journalPath:join(state,"intake.sqlite"),trustedReceiverUid:receiverUid,trustedReceiverGid:receiverUid}},
 	}),{mode:0o600});
 	async function request({locked=true,claimed=false,request=activation}={}) {
 		const brokerRequestId=randomUUID();
 		const dir=join(exchange,brokerRequestId);
-		await mkdir(dir);
-		await writeFile(join(dir,claimed?"request.json":"request.ready"),JSON.stringify({...request,brokerRequestId}));
+		await mkdir(dir,{mode:0o700});
+		const packet=join(dir,claimed?"request.json":"request.ready");
+		await writeFile(packet,JSON.stringify({...request,brokerRequestId}),{mode:0o600});
+		if (receiverUid) {
+			await chown(dir,receiverUid,receiverUid);
+			await chown(packet,receiverUid,receiverUid);
+		}
 		const args=[process.execPath,join(host,"profile-broker.mjs"),exchange,config];
-		const result=locked ? spawnSync("flock",["-n","-F",lock,...args],{encoding:"utf8",timeout:10000}) :
-			spawnSync(args[0]!,args.slice(1),{encoding:"utf8",timeout:10000});
+		const options={encoding:"utf8" as const,timeout:10000,env:{...process.env,TMPDIR:hostTmp}};
+		const result=locked ? spawnSync("flock",["-n","-F",lock,...args],options) :
+			spawnSync(args[0]!,args.slice(1),options);
 		assert.equal(result.status,0,result.stderr);
-		return JSON.parse(await readFile(join(dir,"answer.json"),"utf8"));
+		const answer=join(dir,"answer.json");
+		if (receiverUid) {
+			const info=await stat(answer);
+			assert.equal(info.uid,0);
+			assert.equal(info.gid,receiverUid);
+			assert.equal(info.mode & 0o777,0o640);
+		}
+		return JSON.parse(await readFile(answer,"utf8"));
 	}
 	assert.match((await request({locked:false})).error,/exclusive update lock/);
 	assert.equal((await request()).ok,false);

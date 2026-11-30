@@ -6,6 +6,7 @@ import {fetchValidationBase,overlayRedTests,verifyCandidateScope} from './git-sc
 import {consultAll,selectedConsultants,consultantProfiles} from './consultants.mjs';
 import {consultantWorkspace} from './consultant-workspace.mjs';
 import {recoverValidation} from './validation-recovery.mjs';
+import {withReceiverExchangeOutputs} from './receiver-exchange.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {calculatorRepo,queueCalculator,reconcileCalculator,sandboxRepo,queueSandbox,reconcileSandbox} from './calculator-deployment.mjs';
 import {allowsCohortRequest,developmentRecipe,developmentRecipePredecessor,projectRecipes,scopedIssueCohort,testCandidate} from './profile-recipes.mjs';
@@ -28,10 +29,14 @@ const scopedPublisher = config.scopedPublisher ?? ciPublisher;
 const scopedProject = scopedPublisher && projects[scopedPublisher.scope?.repo];
 const vsemuProfile = scopedProject?.recipe === 'vsemu-vue-site-v1';
 const continuous = scopedPublisher?.continuous;
+const otherReceiver = continuous?.trustedReceiverUid!==undefined && continuous.trustedReceiverUid!==process.getuid?.();
 if (continuous !== undefined) {
   const configInfo = await lstat(configurationPath);
-  if (!continuous || Object.keys(continuous).some(key=>!['server','defaultClass','journalPath','trustedReceiverUid'].includes(key)) ||
+  if (!continuous || Object.keys(continuous).some(key=>!['server','defaultClass','journalPath','trustedReceiverUid','trustedReceiverGid'].includes(key)) ||
       (continuous.trustedReceiverUid!==undefined && (!Number.isSafeInteger(continuous.trustedReceiverUid) || continuous.trustedReceiverUid<0)) ||
+      (continuous.trustedReceiverGid!==undefined && (continuous.trustedReceiverUid===undefined ||
+        !Number.isInteger(continuous.trustedReceiverGid) || continuous.trustedReceiverGid<1 || continuous.trustedReceiverGid>=2**32-1)) ||
+      (otherReceiver && (process.platform!=='linux' || process.getuid?.()!==0 || continuous.trustedReceiverGid===undefined)) ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(continuous.server ?? '') ||
       !['assignment','consultation','development'].includes(continuous.defaultClass) ||
       typeof continuous.journalPath !== 'string' || !isAbsolute(continuous.journalPath) ||
@@ -45,6 +50,9 @@ if (continuous !== undefined) {
 }
 if (Object.values(projects).some(project=>project.recipe==='vsemu-vue-site-v1') && (!vsemuProfile || !continuous))
   throw Error('Vsemu validation requires its explicit continuous App publisher');
+const receiverOutput = (dir,action) => otherReceiver
+  ? withReceiverExchangeOutputs({root,dir,uid:continuous.trustedReceiverUid,gid:continuous.trustedReceiverGid},action)
+  : action(undefined);
 const vsemuPolicy = vsemuProfile && await import('./runtime/vsemu-validation.js');
 const testEnrollment = ciPublisher && await (async()=>{
   if (typeof ciPublisher.enrollmentFile !== 'string' || !ciPublisher.enrollmentFile.startsWith('/') ||
@@ -265,9 +273,13 @@ function testRequestAllowed(req){
       req.cards[0]?.issue === scopedProject.controlledIssue)));
 }
 
-async function execute(dir) {
+async function requestFrom(dir,output) {
+  if (output) return output.request();
   await regular(join(dir,'request.json'),3*1024*1024);
-  const req=JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
+  return JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
+}
+async function execute(dir,output) {
+  const req=await requestFrom(dir,output);
   if(retiredRequest(req))throw Error('Repository is retired on this publisher');
   if (scopedPublisher && req.repo !== scopedPublisher.scope.repo) throw Error('Request is outside the scoped publisher project');
   if(!ownRequestAllowed(req))throw Error('Request outside the committed own pilot');
@@ -317,6 +329,7 @@ async function execute(dir) {
       providers.set(event.name,event);
       const bytes=JSON.stringify({phase:req.phase,updatedAt:event.updatedAt,providers:[...providers.values()]});
       written=written.then(async()=>{
+        if (output) return output.publish('progress.json',bytes);
         await writeFile(join(dir,'progress.tmp'),bytes,{mode:0o600,flag:'wx'});
         await rename(join(dir,'progress.tmp'),join(dir,'progress.json'));
       });
@@ -336,8 +349,11 @@ async function execute(dir) {
           const identity=workspace.identities.get(entry);if(!identity)throw Error('Unregistered workspace reader');
           logs.push(JSON.stringify({reader:entry,...identity,events:text.split('\n').filter(Boolean).slice(0,2000).map(line=>JSON.parse(line))}));
         }
-        await writeFile(join(dir,'workspace-reads.jsonl'),logs.join('\n')+'\n',{mode:0o600});
-        await workspace.dispose();
+        try {
+          const bytes=logs.join('\n')+'\n';
+          if (output) await output.publish('workspace-reads.jsonl',bytes);
+          else await writeFile(join(dir,'workspace-reads.jsonl'),bytes,{mode:0o600});
+        } finally { await workspace.dispose(); }
       }
     }
   }
@@ -354,7 +370,8 @@ async function execute(dir) {
       await git(temp,['fetch','--no-tags','origin','refs/heads/'+source+':refs/heads/seed']);
       const bundle=join(temp,'seed.bundle');
       await git(temp,['bundle','create',bundle,'refs/heads/seed']);
-      await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
+      if (output) await output.seed(bundle);
+      else await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
       // The exchange's legacy dev field carries the target head used as the lease.
       return {sha:await git(temp,['rev-parse','refs/heads/seed']),dev:targetHead};
     }
@@ -405,43 +422,48 @@ async function execute(dir) {
     return {sha:req.sha,tests,log:report,...(artifact?{artifact}:{}),awaitDeployment:req.action==='publish' && requiresLiveAcceptance(req)};
   } finally {await rm(temp,{recursive:true,force:true});}
 }
-async function reply(dir) {
+async function reply(dir,output) {
   let answer;
-  try{answer={ok:true,value:await execute(dir)};}catch(e){answer={ok:false,error:String(e.message).slice(-10000)};}
-  await writeFile(join(dir,'answer.tmp'),JSON.stringify(answer),{mode:0o600,flag:'wx'});
+  try{answer={ok:true,value:await execute(dir,output)};}catch(e){answer={ok:false,error:String(e.message).slice(-10000)};}
+  const bytes=JSON.stringify(answer);
+  if (output) return output.reply(bytes);
+  await writeFile(join(dir,'answer.tmp'),bytes,{mode:0o600,flag:'wx'});
   await rename(join(dir,'answer.tmp'),join(dir,'answer.json'));
 }
 
 // A service restart may occur after claim or after writing the result but before renaming it.
 // This path observes existing evidence without issuing another consultation or push.
-async function recoverClaim(dir,id){
+async function recoverClaim(dir,id,output){
   if(await lstat(join(dir,'answer.json')).catch(()=>null))return;
-  const claimed=join(dir,'request.json');
-  try{await regular(claimed,3*1024*1024);}catch(e){if(e.code==='ENOENT')return;throw e;}
-  const req=JSON.parse(await readFile(claimed,'utf8'));
+  const req=await requestFrom(dir,output).catch(error=>{if(error.code!=='ENOENT')throw error;});
+  if(!req)return;
   if(req.brokerRequestId!==id)return;
   if (retiredRequest(req) || (scopedPublisher && req.repo !== scopedPublisher.scope.repo) ||
-      !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req) || !testRequestAllowed(req)) return storeUncertain(dir);
+      !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req) || !testRequestAllowed(req)) return storeUncertain(dir,output);
   const staged=join(dir,'answer.tmp');
-  const pending=await readFile(staged,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;});
+  const pending=await (output ? output.readClaim() : readFile(staged,'utf8')).catch(e=>{if(e.code!=='ENOENT')throw e;});
 
   if (req.action==='activate-vsemu-dev') {
     // This has only an idempotent local activation effect. The normal execution path still rechecks every gate.
-    await rm(staged,{force:true});
-    await reply(dir);
+    if (output) await output.discardClaim();
+    else await rm(staged,{force:true});
+    await reply(dir,output);
     return;
   }
   if (continuous && req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)) {
     const value=await reconcileContinuousPublication(req).catch(()=>null);
-    if(!value)return storeUncertain(dir);
+    if(!value)return storeUncertain(dir,output);
+    const bytes=JSON.stringify({ok:true,value});
+    if (output) return output.publish('answer.json',bytes);
     const reconciled=join(dir,'reconciled.tmp');
-    await writeFile(reconciled,JSON.stringify({ok:true,value}),{mode:0o600,flag:'wx'});
+    await writeFile(reconciled,bytes,{mode:0o600,flag:'wx'});
     await rename(reconciled,join(dir,'answer.json'));
     return;
   }
   if(pending){
     try{const result=JSON.parse(pending);if(typeof result.ok!=='boolean')throw Error('Incomplete answer');}
-    catch{return storeUncertain(dir);}
+    catch{return storeUncertain(dir,output);}
+    if (output) return output.publish('answer.json',pending);
     await rename(staged,join(dir,'answer.json'));return;
   }
   if(['test-red','test-head','test'].includes(req.action)&&Object.hasOwn(projects,req.repo)){
@@ -451,26 +473,30 @@ async function recoverClaim(dir,id){
           try{const {stdout}=await run('docker',['inspect',name],{timeout:10000,maxBuffer:65536});const [value]=JSON.parse(stdout);return {running:value.State.Running,owner:value.Config.Labels?.['jam-bot.validation']};}
           catch(error){if(/No such (?:object|container)/i.test(String(error.stderr??'')))return null;throw error;}
         },
-        stop:name=>run('docker',['rm','-f',name],{timeout:10000}),replay:()=>reply(dir)
+        stop:name=>run('docker',['rm','-f',name],{timeout:10000}),replay:()=>reply(dir,output)
       });return;
-    }catch(error){if(/ownership|budget exhausted/.test(error.message))return storeUncertain(dir);throw error;}
+    }catch(error){if(/ownership|budget exhausted/.test(error.message))return storeUncertain(dir,output);throw error;}
   }
   if(req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)){
     if (cohort || ciPublisher) await authorizedFiles(req);
     const current=await gh('repos/'+req.repo+'/git/ref/heads/'+targetBranch);
     if(current.object?.sha===req.sha){
       const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base='+targetBranch+'&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
-      if(prs.length!==1)return storeUncertain(dir);
+      if(prs.length!==1)return storeUncertain(dir,output);
       await verifyIntegrationPr(req.repo,prs[0].number,req.sha,prApi,{targetBranch});
-      await writeFile(staged,JSON.stringify({ok:true,value:{sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)}}),{mode:0o600,flag:'wx'});
+      const bytes=JSON.stringify({ok:true,value:{sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)}});
+      if (output) return output.publish('answer.json',bytes);
+      await writeFile(staged,bytes,{mode:0o600,flag:'wx'});
       await rename(staged,join(dir,'answer.json'));return;
     }
   }
-  await storeUncertain(dir);
+  await storeUncertain(dir,output);
 }
-async function storeUncertain(dir){
+async function storeUncertain(dir,output){
+  const bytes=JSON.stringify({ok:false,uncertain:true,error:'Host restarted after claiming the request and has no confirmed result.'});
+  if (output) return output.publish('answer.json',bytes);
   const file=join(dir,'uncertain.tmp');
-  await writeFile(file,JSON.stringify({ok:false,uncertain:true,error:'Host restarted after claiming the request and has no confirmed result.'}),{mode:0o600});
+  await writeFile(file,bytes,{mode:0o600});
   await rename(file,join(dir,'answer.json'));
 }
 
@@ -490,16 +516,16 @@ do {
       await regular(pending,3*1024*1024);
       consult=JSON.parse(await readFile(pending,'utf8')).action==='consult';
     }catch(error){if(error.code==='ENOENT'){
-      if(!running.has(id))await recoverClaim(dir,id).catch(error=>console.error('Cannot reconcile publisher request',id,error.code??error.name));
+      if(!running.has(id))await receiverOutput(dir,output=>recoverClaim(dir,id,output)).catch(error=>console.error('Cannot reconcile publisher request',id,error.code??error.name));
       continue;
     }throw error;}
     if(consult && consultations.size>=4)continue;
     try{await rename(pending,join(dir,'request.json'));}catch{continue;}
     if(consult){
       running.add(id);
-      const active=reply(dir).catch(()=>console.error('Could not store consultation reply')).finally(()=>{running.delete(id);consultations.delete(active);});
+      const active=receiverOutput(dir,output=>reply(dir,output)).catch(()=>console.error('Could not store consultation reply')).finally(()=>{running.delete(id);consultations.delete(active);});
       consultations.add(active);
-    }else await reply(dir);
+    }else await receiverOutput(dir,output=>reply(dir,output));
   }
   if(!scopedTransport&&!retiredRequest({repo:calculatorRepo})&&!await revoked(calculatorRepo)&&!await migrationBlocked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
   if(!scopedTransport&&!retiredRequest({repo:sandboxRepo})&&!await revoked(sandboxRepo)&&!await migrationBlocked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
