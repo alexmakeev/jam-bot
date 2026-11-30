@@ -92,7 +92,7 @@ test("combined artifact evidence binds checks, exact bytes, revision, browser, a
 	const {root,host}=await fixture(t);
 	const validation=await import(pathToFileURL(join(host,"vsemu-validation.mjs")).href);
 	const {activateVsemuDev,activateAndProveVsemuDev}=await import(pathToFileURL(join(host,"vsemu-dev-activation.mjs")).href);
-	const {readVsemuDevRequest}=await import(pathToFileURL(join(host,"vsemu-dev-server.mjs")).href);
+	const {readVsemuDevRequest,retainedAssetsName}=await import(pathToFileURL(join(host,"vsemu-dev-server.mjs")).href);
 	const frame=(path:string,text:string) => JSON.stringify([path,Buffer.from(text).toString("base64")]);
 	const files=[frame("index.html","<html>exact</html>"),frame("sw.js","worker"),frame(release+"catalog.js","app"),
 		frame(release+"catalog.css","style"),frame(release+"games/demo/index.html","<article>lesson</article>")];
@@ -158,16 +158,22 @@ test("combined artifact evidence binds checks, exact bytes, revision, browser, a
 		readPublished:async()=>({...publication,batch}),
 		prove:async()=>{
 			if (++proofs===1) throw Error("fixture interrupted after activation");
-			return {catalog,served:"f".repeat(64)};
+			return {catalog,served:"f".repeat(64),container:"3".repeat(64)+"|true|2026-11-30T20:00:00Z|127.0.0.1:4183"};
 		},
 	};
 	await assert.rejects(activateAndProveVsemuDev(activation),/interrupted after activation/);
 	const activated=await stat(join(nextDev,"current"));
+	const record=join(nextDev,retainedAssetsName,release.split("/")[2]+".json");
+	await unlink(record);
+	await assert.rejects(activateAndProveVsemuDev({...activation,verifyOnly:true}),/Missing original Dev verification outcome/);
+	await assert.rejects(readFile(record),{code:"ENOENT"});
 	const exact=await activateAndProveVsemuDev(activation);
+	await readFile(record);
 	assert.equal((await stat(join(nextDev,"current"))).ino,activated.ino);
 	assert.equal(await readlink(join(nextDev,"previous")),"releases/previous-release");
 	assert.equal(exact.proof.batch,batch);
 	assert.deepEqual(await activateAndProveVsemuDev(activation),exact);
+	assert.deepEqual(await activateAndProveVsemuDev({...activation,verifyOnly:true}),exact);
 	assert.equal(proofs,2);
 	await assert.rejects(activateAndProveVsemuDev({...activation,generation:3}),/original pointer and authorization/);
 	await unlink(join(nextDev,"current"));

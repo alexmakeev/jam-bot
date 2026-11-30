@@ -20,7 +20,7 @@ async function existingPointer(directory) {
   return pointer;
 }
 
-async function retainAssets(directory,target,files,{preflight=false}={}) {
+async function retainAssets(directory,target,files,{preflight=false,verifyOnly=false}={}) {
   const inventories = new Map();
   for (const {path,sha256} of files) {
     const release=devAssetRelease(path);
@@ -31,7 +31,7 @@ async function retainAssets(directory,target,files,{preflight=false}={}) {
   }
   if (!inventories.size) return;
   const retained = join(directory,retainedAssetsName);
-  await mkdir(retained,{mode:0o755,recursive:true});
+  if (!verifyOnly) await mkdir(retained,{mode:0o755,recursive:true});
   await ownedDirectory(retained);
   const current = await readdir(retained);
   const additions = [...inventories.keys()].filter(release=>!current.includes(release+".json"));
@@ -48,6 +48,7 @@ async function retainAssets(directory,target,files,{preflight=false}={}) {
         throw Error("Conflicting Vsemu Dev release URL");
       continue;
     }
+    if (verifyOnly) throw new VsemuDevProofFailure("Reviewed Dev release assets were not retained");
     if (preflight) continue;
     const staged = await mkdtemp(join(retained,".record-"));
     try {
@@ -140,17 +141,32 @@ async function readDevRecord(file) {
   if (!info) return;
   if (!info.isFile() || info.uid!==process.getuid?.() || info.nlink!==1 || (info.mode & 0o077) || info.size>16384)
     throw new VsemuDevProofFailure("Unsafe Dev proof record");
-  return JSON.parse(await readFile(file,"utf8"));
+  try { return JSON.parse(await readFile(file,"utf8")); }
+  catch { throw new VsemuDevProofFailure("Uncertain saved Dev proof record"); }
 }
 
 async function syncRecord(file,record) {
+  const bytes=JSON.stringify(record);
+  if (!bytes || Buffer.byteLength(bytes)>16384) throw new VsemuDevProofFailure("Dev proof record exceeds its bound");
   const handle=await open(file,"wx",0o600);
   try {
-    await handle.writeFile(JSON.stringify(record));
+    await handle.writeFile(bytes);
     await handle.sync();
   } finally { await handle.close(); }
   const folder=await open(join(file,".."),"r");
   try { await folder.sync(); } finally { await folder.close(); }
+}
+
+function requireServedEvidence(evidence,identity) {
+  const catalog=evidence?.catalog;
+  if (!evidence || Object.keys(evidence).sort().join(",")!=="catalog,container,served" ||
+      !catalog || Object.keys(catalog).sort().join(",")!=="artifact,check,revision,tree,version" ||
+      catalog.version!==1 || catalog.check!=="home-family-draft-navigation" || catalog.revision!==identity.sha ||
+      catalog.tree!==identity.artifact.tree || catalog.artifact!==identity.artifact.digest ||
+      !/^[a-f0-9]{64}$/.test(evidence.served) ||
+      !/^[a-f0-9]{64}\|true\|[0-9T:.Z+-]{10,40}\|127\.0\.0\.1:4183$/.test(evidence.container))
+    throw new VsemuDevProofFailure("Dev verification did not return exact bounded evidence");
+  return evidence;
 }
 
 export async function activateAndProveVsemuDev({directory,artifactRoot,devOwnerUid,readPublished,publication,batch,
@@ -200,23 +216,26 @@ export async function activateAndProveVsemuDev({directory,artifactRoot,devOwnerU
   const outcomePath=join(location,batch+"-proof-outcome.json");
   const outcome=await readDevRecord(outcomePath);
   if (outcome) {
-    if (JSON.stringify(outcome.identity)!==JSON.stringify(identity) || !outcome.evidence)
+    if (JSON.stringify(outcome.identity)!==JSON.stringify(identity) || !outcome.evidence || outcome.failure)
       throw new VsemuDevProofFailure(outcome.failure ?? "Saved Dev proof differs from this release");
-    return {sha,digest:artifact.digest,previous:intent.previous,proof:{...identity,evidence:outcome.evidence}};
+    await retainAssets(directory,target,installed.files,{verifyOnly:true});
+    const evidence=requireServedEvidence(outcome.evidence,identity);
+    return {sha,digest:artifact.digest,previous:intent.previous,proof:{...identity,evidence}};
   }
   if (verifyOnly) throw new VsemuDevProofFailure("Missing original Dev verification outcome");
+  await retainAssets(directory,target,installed.files);
   const attemptFiles=[1,2].map(number=>join(location,batch+"-proof-"+number+".json"));
   const slot=(await Promise.all(attemptFiles.map(readDevRecord))).findIndex(record=>!record);
   if (slot<0) throw new VsemuDevProofFailure("Dev verification attempt limit reached");
   await syncRecord(attemptFiles[slot],{identity,attempt:slot+1});
   let evidence;
   try {
-    evidence=await prove(join(artifactRoot,sha),installed);
+    evidence=requireServedEvidence(await prove(join(artifactRoot,sha),installed),identity);
     await assertPublished();
     if (await existingPointer(directory)!==target)
       throw new VsemuDevProofFailure("Dev pointer changed during verification");
   } catch (error) {
-    if (error instanceof VsemuDevProofFailure) await syncRecord(outcomePath,{identity,failure:error.message});
+    if (error instanceof VsemuDevProofFailure) await syncRecord(outcomePath,{identity,failure:error.message.slice(0,512)});
     throw error;
   }
   await syncRecord(outcomePath,{identity,evidence});

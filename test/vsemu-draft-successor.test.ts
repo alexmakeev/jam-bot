@@ -1,18 +1,60 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, unlink } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { Journal } from "../src/intake-journal.js";
 import { checkpointRole } from "../src/role-checkpoint.js";
 import { atomicJson } from "../src/storage.js";
 import { openTopic } from "../src/topics.js";
 import { fingerprint } from "../src/work-progress.js";
+import { readSealedVsemuSnapshot } from "../src/vsemu-draft-successor.js";
 import type { ContinuousTaskScope } from "../src/continuous-task.js";
 
+test("immutable sealed Vsemu snapshots retain exact row data and reject unsafe sidecars", async t=>{
+	const root=await realpath(await mkdtemp(join(tmpdir(),"jam-vsemu-sealed-db-")));
+	t.after(()=>rm(root,{recursive:true,force:true}));
+	const path=join(root,"prior #draft.sqlite");
+	const live=new DatabaseSync(path);
+	try {
+		live.exec("PRAGMA journal_mode=WAL; CREATE TABLE effects(name TEXT); INSERT INTO effects VALUES('original'); "+
+			"PRAGMA wal_checkpoint(TRUNCATE);");
+		const baseline=await readFile(path);
+		const seal=createHash("sha256").update(baseline).digest("hex");
+		const {names,materialized}=await readSealedVsemuSnapshot(path,seal,db=>({
+			names:db.prepare("SELECT name FROM effects").all().map(row=>row.name),
+			materialized:String(db.prepare("PRAGMA database_list").get()?.file),
+		}));
+		assert.deepEqual(names,["original"]);
+		if (materialized!==path) await assert.rejects(stat(materialized),{code:"ENOENT"});
+		let failedCopy:string|undefined;
+		await assert.rejects(readSealedVsemuSnapshot(path,seal,db=>{
+			failedCopy=String(db.prepare("PRAGMA database_list").get()?.file);
+			throw Error("fixture inspector failed");
+		}),/fixture inspector failed/);
+		if (failedCopy && failedCopy!==path) await assert.rejects(stat(failedCopy),{code:"ENOENT"});
+		assert.equal((await stat(path+"-wal")).size,0);
+		assert.deepEqual(await readFile(path),baseline);
+		await assert.rejects(readSealedVsemuSnapshot(path,"0".repeat(64),()=>assert.fail()),/source changed/);
+		live.exec("INSERT INTO effects VALUES('committed only in live WAL')");
+		assert.ok((await stat(path+"-wal")).size>0);
+		assert.deepEqual(await readFile(path),baseline);
+		await assert.rejects(readSealedVsemuSnapshot(path,seal,()=>assert.fail()),/unsafe or nonempty sidecar/);
+		assert.equal(live.prepare("SELECT count(*) AS n FROM effects").get()?.n,2);
+	} finally { live.close(); }
+	const current=await readFile(path);
+	const seal=createHash("sha256").update(current).digest("hex");
+	await writeFile(path+"-journal","hot fixture");
+	await assert.rejects(readSealedVsemuSnapshot(path,seal,()=>assert.fail()),/unsafe or nonempty sidecar/);
+	await unlink(path+"-journal");
+	await symlink(path,path+"-wal");
+	await assert.rejects(readSealedVsemuSnapshot(path,seal,()=>assert.fail()),/unsafe or nonempty sidecar/);
+});
+
 test("Vsemu startup leaves the original attempt untouched across partial successor authorization", async t=>{
-	const state=await mkdtemp(join(tmpdir(),"jam-vsemu-draft-cut-"));
+	const state=await realpath(await mkdtemp(join(tmpdir(),"jam-vsemu-draft-cut-")));
 	t.after(()=>rm(state,{recursive:true,force:true}));
 	const continuous:ContinuousTaskScope={server:randomUUID(),repoId:1448506403,repository:"alexmakeev/vsemu-ru",
 		generation:2,installation:20,app:30,account:40,defaultClass:"development",targetBranch:"main"};

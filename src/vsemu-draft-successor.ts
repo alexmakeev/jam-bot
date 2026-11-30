@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { continuousScopeKey } from "./continuous-task.js";
@@ -12,6 +14,7 @@ import type { Journal, Topic } from "./intake-journal.js";
 import { verifyDecisionComment } from "./material-decision.js";
 import { exchange, git } from "./profile-checkout.js";
 import { checkpointRole } from "./role-checkpoint.js";
+import { reportedRuntimeBlocker } from "./role-failure.js";
 import type { RoleReceipt, RoleStage } from "./role-harness.js";
 import { observe } from "./review-supervisor.js";
 import { claimJson, readJson } from "./storage.js";
@@ -169,16 +172,53 @@ async function verifySeal(root: string, state: string, input: DraftInput,
 			await realpath(file)!==file || digest(await readFile(file))!==sha256)
 			throw Error("Sealed draft source changed");
 	}
-	for (const [name,expected] of [
-		["intake.sqlite.snapshot",input.backups.intake],
-		["specifications.sqlite.snapshot",input.backups.specifications],
-		["work-progress.sqlite.snapshot",input.backups.progress],
-	] as const) {
-		const path=join(root,name);
-		const info=await lstat(path);
-		if (!info.isFile() || info.nlink!==1 || info.size>48*1024*1024 || info.mode & 0o022 ||
-			await realpath(path)!==path || digest(await readFile(path))!==expected)
-			throw Error("Sealed draft database source changed");
+}
+
+async function assertSealedSidecars(path: string) {
+	for (const suffix of ["-wal","-journal"]) {
+		const sidecar=await lstat(path+suffix).catch((error:NodeJS.ErrnoException)=>{
+			if (error.code!=="ENOENT") throw error;
+		});
+		if (sidecar && (!sidecar.isFile() || sidecar.nlink!==1 || sidecar.size!==0 || (sidecar.mode & 0o022)))
+			throw Error("Sealed draft database has an unsafe or nonempty sidecar");
+	}
+}
+
+export async function readSealedVsemuSnapshot<T>(path: string, expected: string, inspect: (db:DatabaseSync) => T) {
+	const main=await lstat(path);
+	if (!main.isFile() || main.nlink!==1 || main.size>48*1024*1024 || main.mode & 0o022 ||
+		await realpath(path)!==path)
+		throw Error("Sealed draft database source changed");
+	const bytes=await readFile(path);
+	if (bytes.length!==main.size || digest(bytes)!==expected)
+		throw Error("Sealed draft database source changed");
+	await assertSealedSidecars(path);
+	const uri=pathToFileURL(path);
+	uri.searchParams.set("immutable","1");
+	let scratch: string | undefined;
+	let snapshot: DatabaseSync | undefined;
+	try {
+		try {
+			snapshot=new DatabaseSync(uri.href,{readOnly:true});
+			snapshot.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+		} catch (error) {
+			snapshot?.close();
+			snapshot=undefined;
+			const failure=error as NodeJS.ErrnoException & {errcode?:number};
+			if (failure.code!=="ERR_SQLITE_ERROR" || failure.errcode!==14) throw error;
+			await assertSealedSidecars(path);
+			scratch=await mkdtemp(join(tmpdir(),"jam-sealed-vsemu-"));
+			const copy=join(scratch,"snapshot.sqlite");
+			await writeFile(copy,bytes,{mode:0o600,flag:"wx"});
+			snapshot=new DatabaseSync(copy,{readOnly:true});
+		}
+		snapshot.exec("PRAGMA query_only=ON");
+		if (snapshot.prepare("PRAGMA quick_check").get()?.quick_check!=="ok")
+			throw Error("Invalid sealed draft database");
+		return inspect(snapshot);
+	} finally {
+		try { snapshot?.close(); }
+		finally { if (scratch) await rm(scratch,{recursive:true,force:true}); }
 	}
 }
 
@@ -199,23 +239,26 @@ function noNewEffects(journal: Journal, input: DraftInput, committed?: string) {
 		throw Error("Original Task has another recovery or resolution");
 }
 
-function verifyEarlierEffects(root: string,state: string,journal: Journal, input: DraftInput) {
-	for (const [filename,query,parameters,current] of [
+async function verifyEarlierEffects(root: string,state: string,journal: Journal, input: DraftInput) {
+	for (const [filename,query,parameters,current,expected] of [
 		["intake.sqlite","SELECT operator,decision,session_state FROM resolutions WHERE delivery=? AND session_state='worker' ORDER BY decision",
-			[input.delivery],journal.db],
+			[input.delivery],journal.db,input.backups.intake],
 		["intake.sqlite","SELECT scope,head,digest,plan,evidence FROM continuous_seed_recoveries WHERE delivery=?",
-			[input.delivery],journal.db],
+			[input.delivery],journal.db,input.backups.intake],
 		["specifications.sqlite","SELECT stage,digest,receipt FROM publications WHERE issue=? ORDER BY stage,digest",
-			[input.issue],undefined],
+			[input.issue],undefined,input.backups.specifications],
+		["work-progress.sqlite","SELECT key,body,status,receipt FROM events WHERE issue=? ORDER BY key",
+			[input.issue],undefined,input.backups.progress],
 	] as const) {
-		const previous=new DatabaseSync(join(root,filename+".snapshot"),{readOnly:true});
-		const live=current ?? new DatabaseSync(join(state,filename),{readOnly:true});
+		const previous=await readSealedVsemuSnapshot(join(root,filename+".snapshot"),expected,
+			db=>db.prepare(query).all(...parameters));
+		let live;
 		try {
-			if (!isDeepStrictEqual(previous.prepare(query).all(...parameters),live.prepare(query).all(...parameters)))
+			live=current ?? new DatabaseSync(join(state,filename),{readOnly:true});
+			if (!isDeepStrictEqual(previous,live.prepare(query).all(...parameters)))
 				throw Error("Earlier Vsemu review or recovery no longer matches the sealed state");
 		} finally {
-			previous.close();
-			if (!current) live.close();
+			if (!current) live?.close();
 		}
 	}
 }
@@ -228,7 +271,7 @@ export async function recoverVsemuDraft(topic: Topic,state: string,journal: Jour
 	const approval=approvalFromEvent(event);
 	const source=await originalInputs(topic,state,input,signal);
 	await verifySeal(root,state,input,source);
-	verifyEarlierEffects(root,state,journal,input);
+	await verifyEarlierEffects(root,state,journal,input);
 	await requirePreDraftEffects(state,source.folder,source.attempt.challenge,input.issue);
 	const sealed=await observe(source.job,source.attempt,join(root,"claude-home",".claude"));
 	const live=await observe(source.job,source.attempt);
@@ -268,7 +311,12 @@ export async function recoverVsemuDraft(topic: Topic,state: string,journal: Jour
 			noNewEffects(journal,input,quarantineAudit(id));
 			const before=db.prepare("SELECT 1 FROM resolutions WHERE delivery=? AND decision=? AND session_state=?")
 				.get(input.delivery,quarantineAudit(id),"verified-quarantine");
-			if (!before) {
+			if (before) {
+				const held=db.prepare("SELECT workerState,localHold,workerReason FROM intake WHERE delivery=?")
+					.get(input.delivery);
+				if (held?.workerState!=="review" || held.localHold!==1 || held.workerReason!==quarantineReason)
+					throw Error("Recorded original draft quarantine is no longer in force");
+			} else {
 				const changed=db.prepare("UPDATE intake SET workerState='review',localHold=1,workerReason=? "+
 					"WHERE delivery=? AND state='received' AND workerState='running' AND specCheckpoint='starting'")
 					.run(quarantineReason,input.delivery);
@@ -283,6 +331,8 @@ export async function recoverVsemuDraft(topic: Topic,state: string,journal: Jour
 		}
 		return {issue:input.issue,digest:id,quarantined:true};
 	}
+	const blocker=reportedRuntimeBlocker("architect",live.receipt.output);
+	if (blocker) throw blocker;
 	if (!actor) return {issue:input.issue,digest:id,prepared:true};
 	if (actor.id!==approval.actor.id ||
 		!await verifyDecisionComment(topic,input.issue,actor.comment,{id:actor.id,login:actor.login,type:"User"},decision(id)))
