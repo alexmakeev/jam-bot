@@ -14,6 +14,8 @@ export class TaskAdmission {
 	constructor(private readonly protect = validateTaskApproval) {}
 
 	admit(route: TopicRuntime, event: Intake): Promise<number> {
+		if (Boolean(route.topic.continuous) !== Boolean(event.continuous))
+			return Promise.resolve(409);
 		const pilot = ownPilotIssue(route);
 		if (pilot !== undefined && event.issue !== pilot)
 			return Promise.resolve(409);
@@ -46,8 +48,8 @@ export class TaskAdmission {
 				{ ...approvalFromEvent(event), ...(route.devLeo ? { issueId: route.devLeo.issueId } : {}) },
 				true,
 			);
-			route.journal.finishAdmission(event.delivery);
-			return 202;
+			const settled = route.journal.finishAdmission(event.delivery);
+			return event.continuous && !settled ? 409 : 202;
 		} catch (err) {
 			if (!(err instanceof TaskApprovalDenied)) throw err; // Retryable failures remain durable.
 			route.journal.finishAdmission(event.delivery, err.message);

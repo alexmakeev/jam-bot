@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { continuousEvidenceKey, continuousScopeKey, terminalTaskReceipt, type ContinuousTaskEvidence, type ContinuousTaskScope, type HistoricalTask } from "./continuous-task.js";
 import type { ConsultationSubmission } from "./profile-checkout.js";
 
 export interface AdviceWait extends ConsultationSubmission {
@@ -15,10 +16,13 @@ export interface Topic {
 	cwd: string;
 	defaultEnvironment?: string;
 	defaultClass?: import("./profile-card.js").ProfileKind;
+	continuous?: ContinuousTaskScope;
 }
 export interface Intake {
 	delivery: string;
 	issue: number;
+	issueId?: number;
+	continuous?: ContinuousTaskEvidence;
 	title: string;
 	body: string;
 	action?: "opened" | "locked" | "task";
@@ -46,6 +50,10 @@ export function decodeIntake(row: Record<string, SQLOutputValue>): Intake {
 	return {
 		delivery: String(row.delivery),
 		issue: Number(row.issue),
+		...(row.issueId == null ? {} : { issueId: Number(row.issueId) }),
+		...(row.continuousApproval == null ? {} : {
+			continuous: JSON.parse(String(row.continuousApproval)) as ContinuousTaskEvidence,
+		}),
 		title: String(row.title),
 		body: String(row.body),
 		action:
@@ -102,6 +110,9 @@ export class Journal {
           PRIMARY KEY(issue,blocker)
         );
         CREATE TABLE IF NOT EXISTS worker_advice_waits(delivery TEXT PRIMARY KEY, snapshot TEXT NOT NULL, resumed INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS continuous_task_enrollment(singleton INTEGER PRIMARY KEY CHECK(singleton=1), scope TEXT NOT NULL, history TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS continuous_task_requests(digest TEXT PRIMARY KEY, action TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS continuous_task_withdrawals(issue INTEGER PRIMARY KEY, issueId INTEGER NOT NULL, delivery TEXT NOT NULL UNIQUE);
       `);
 			const columns = this.db.prepare("PRAGMA table_info(intake)").all();
 			if (!columns.length) this.db.exec(createIntake);
@@ -127,6 +138,8 @@ export class Journal {
 					"UPDATE intake SET workerState='abandoned', workerReason='Native Task approval required' WHERE action='locked' AND workerState='pending'",
 				);
 			}
+			if (!this.db.prepare("SELECT 1 FROM pragma_table_info('intake') WHERE name='issueId'").get())
+				this.db.exec("ALTER TABLE intake ADD COLUMN issueId INTEGER; ALTER TABLE intake ADD COLUMN continuousApproval TEXT");
 			if (!this.db.prepare("SELECT 1 FROM pragma_table_info('intake') WHERE name='localHold'").get())
 				this.db.exec("ALTER TABLE intake ADD COLUMN localHold INTEGER NOT NULL DEFAULT 0");
 			if (!this.db.prepare("SELECT 1 FROM pragma_table_info('intake') WHERE name='structuredLane'").get())
@@ -214,8 +227,8 @@ export class Journal {
 
 	enqueue(event: Intake, state: "admitting" | "queued" = "queued") {
 		this.db
-			.prepare(`INSERT INTO intake(delivery,issue,action,title,body,actorId,actorLogin,typeId,approvalSource,authorId,authorLogin,kind,state,nativeVerdicts,structuredLane)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+			.prepare(`INSERT INTO intake(delivery,issue,action,title,body,actorId,actorLogin,typeId,approvalSource,authorId,authorLogin,kind,state,nativeVerdicts,structuredLane,issueId,continuousApproval)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
 			.run(
 				event.delivery,
 				event.issue,
@@ -232,11 +245,24 @@ export class Journal {
 				state,
 				Number(Boolean(event.nativeVerdicts)),
 				Number(Boolean(event.structuredLane)),
+				event.issueId ?? null,
+				event.continuous ? JSON.stringify(event.continuous) : null,
 			);
 	}
 
 	beginAdmission(event: Intake): { event: Intake; state: string } | undefined {
 		return this.transaction(() => {
+			const enrollment = this.db.prepare("SELECT scope,history FROM continuous_task_enrollment WHERE singleton=1").get();
+			if (Boolean(enrollment) !== Boolean(event.continuous)) return;
+			if (event.continuous) {
+				const history = JSON.parse(String(enrollment!.history)) as HistoricalTask[];
+				if (!Number.isSafeInteger(event.issueId) || event.issueId! <= 0 ||
+					event.continuous.delivery !== event.delivery ||
+					history.some(pin => pin.number === event.issue || pin.issueId === event.issueId || pin.delivery === event.delivery) ||
+					this.db.prepare("SELECT 1 FROM continuous_task_withdrawals WHERE issue=? OR issueId=?").get(event.issue,event.issueId!) ||
+					this.db.prepare("SELECT 1 FROM intake WHERE issueId=? AND issue<>?").get(event.issueId!,event.issue))
+					return;
+			}
 			this.enqueue(event, "admitting");
 			const row = this.db
 				.prepare("SELECT * FROM intake WHERE issue=? AND action='task'")
@@ -249,7 +275,10 @@ export class Journal {
 				row.title !== event.title ||
 				row.body !== event.body ||
 				(row.structuredLane===1) !== Boolean(event.structuredLane) ||
-				(row.kind ?? undefined) !== event.kind
+				(row.kind ?? undefined) !== event.kind ||
+				(row.issueId ?? undefined) !== event.issueId ||
+				(event.continuous && (typeof row.continuousApproval !== "string" ||
+					continuousEvidenceKey(JSON.parse(row.continuousApproval)) !== continuousEvidenceKey(event.continuous)))
 			)
 				return;
 			return { event: decodeIntake(row), state: String(row.state) };
@@ -269,7 +298,7 @@ export class Journal {
   }
 
 	finishAdmission(delivery: string, rejection?: string) {
-		this.db
+		return this.db
 			.prepare(
 				"UPDATE intake SET state=?,lockVerified=?,reason=? WHERE delivery=? AND state='admitting'",
 			)
@@ -278,7 +307,48 @@ export class Journal {
 				rejection ? 0 : 1,
 				rejection ?? null,
 				delivery,
-			);
+			).changes === 1;
+	}
+
+	hasContinuousEnrollment() {
+		return Boolean(this.db.prepare("SELECT 1 FROM continuous_task_enrollment WHERE singleton=1").get());
+	}
+
+	registerContinuousTasks(scope: ContinuousTaskScope, historical: readonly HistoricalTask[]) {
+		this.transaction(() => {
+			const history = [...historical].sort((left,right) => left.number - right.number);
+			if (history.some(pin => pin.generation >= scope.generation))
+				throw Error("Historical Task generation differs from the installed enrollment");
+			const previous = this.db.prepare("SELECT scope,history FROM continuous_task_enrollment WHERE singleton=1").get();
+			const scopeKey = continuousScopeKey(scope);
+			if (previous && (previous.scope !== scopeKey || previous.history !== JSON.stringify(history)))
+				throw Error("Continuous Task enrollment differs from its durable identity");
+			const legacy = this.db.prepare("SELECT * FROM intake WHERE continuousApproval IS NULL").all();
+			for (const row of legacy) {
+				const pin = history.find(entry => entry.number === row.issue && entry.delivery === row.delivery);
+				if (!pin || row.action !== "task" || row.state !== "received" || row.workerState !== "complete" ||
+					row.nativeVerdicts !== 0 || row.structuredLane !== 0 || typeof row.receipt !== "string" ||
+					pin.receiptSha !== terminalTaskReceipt(row.receipt))
+					throw Error("Legacy Task history was not verified as terminal");
+			}
+			if (history.length !== legacy.length)
+				throw Error("Missing terminal receipt for a historical Task");
+			this.db.prepare("INSERT OR IGNORE INTO continuous_task_enrollment VALUES(1,?,?)").run(scopeKey,JSON.stringify(history));
+		});
+	}
+
+	withdrawContinuousTask(issue: number, issueId: number, delivery: string) {
+		return this.transaction(() => {
+			const row = this.db.prepare("SELECT issueId,continuousApproval FROM intake WHERE issue=? AND action='task'").get(issue);
+			if (row && (!row.continuousApproval || row.issueId !== issueId)) return false;
+			const saved = this.db.prepare("SELECT issueId FROM continuous_task_withdrawals WHERE issue=?").get(issue);
+			if (saved) return saved.issueId === issueId;
+			this.db.prepare("INSERT INTO continuous_task_withdrawals VALUES(?,?,?)").run(issue, issueId, delivery);
+			this.db.prepare("UPDATE intake SET state='rejected',reason='Signed Task withdrawal' WHERE issue=? AND state IN ('admitting','queued')").run(issue);
+			this.db.prepare(`UPDATE intake SET workerState='abandoned',workerReason='Signed Task withdrawal'
+				WHERE issue=? AND workerState IN ('pending','waiting-advice','waiting-decision','waiting-native','review')`).run(issue);
+			return true;
+		});
 	}
 
 	next(structured = false): Intake | undefined {

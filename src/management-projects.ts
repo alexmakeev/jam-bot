@@ -65,6 +65,8 @@ export function configureTopic(
 	kind: (typeof profileKinds)[number],
 	environment: string | null,
 ) {
+	if (route.topic.continuous && kind !== route.topic.continuous.defaultClass)
+		throw new ManagementError(409, "topic_conflict", "The continuous Task default class is pinned in the installed enrollment.");
 	catalog(state, (db) =>
 		db
 			.prepare(

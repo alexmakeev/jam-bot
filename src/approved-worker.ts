@@ -100,7 +100,7 @@ export async function dispatchApprovedWorker(
 					event.title,
 					event.body,
 					approval.kind,
-					topic.defaultClass,
+					topic.continuous?.defaultClass ?? topic.defaultClass,
 				);
 	if (!card && event.body !== WORKER_ACCEPTANCE_BODY)
 		throw new Error("Task scope could not be interpreted");
@@ -114,7 +114,10 @@ export async function dispatchApprovedWorker(
 	} finally {
 		journal.db.close();
 	}
-	if (!resumed) await markApproved(topic, event.issue);
+	if (!resumed) {
+		if (topic.continuous) await authorize();
+		await markApproved(topic, event.issue);
+	}
 	try {
 		if (card) {
 			return await runDeveloperProfile({

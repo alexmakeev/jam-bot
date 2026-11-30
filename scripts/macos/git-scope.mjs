@@ -29,7 +29,7 @@ function integrationSpine(parents, base, candidate) {
   return revision === base ? spine : new Set();
 }
 
-export async function verifyCandidateScope(git, {action,base,sha}, files) {
+export async function verifyCandidateScope(git, {action,base,sha}, files, {regularFilesOnly=false}={}) {
   const history = await git(['rev-list','--parents',base+'..'+sha]);
   const parents = new Map(history.split('\n').filter(Boolean).map(line => {
     const [revision,...ancestors] = line.split(' ');
@@ -38,8 +38,17 @@ export async function verifyCandidateScope(git, {action,base,sha}, files) {
   const integration = action === 'test' || action === 'publish';
   const spine = integration ? integrationSpine(parents,base,sha) : new Set();
   const verifyPaths = async revisions => {
-    const paths = (await git(['diff-tree','--no-commit-id','--name-only','--no-renames','-r','-z',...revisions])).split('\0').filter(Boolean);
-    if (paths.some(path => !files.has(path))) throw Error('Commit outside approved file scope');
+    const fields = (await git(['diff-tree','--no-commit-id',regularFilesOnly?'--raw':'--name-only','--no-renames','-r','-z',...revisions])).split('\0');
+    if (fields.at(-1)==='') fields.pop();
+    if (!regularFilesOnly) {
+      if (fields.some(path => !files.has(path))) throw Error('Commit outside approved file scope');
+      return;
+    }
+    for(let index=0;index<fields.length;index+=2) {
+      if (!/^:(?:000000|100644|100755) (?:000000|100644|100755) /.test(fields[index]))
+        throw Error('Commit changes unsupported file modes');
+      if (!files.has(fields[index+1])) throw Error('Commit outside approved file scope');
+    }
   };
   for (const [revision,ancestors] of parents) {
     if (spine.has(revision) && ancestors.length === 2 && parents.has(ancestors[1])) {

@@ -2612,6 +2612,7 @@ export async function integrateReady(
 	checkNativeReports?: (entries: readonly (Ready & ReadyBranch)[]) => Promise<void>,
 ) {
 	const { state, topic, journal } = runtime;
+	const targetBranch = topic.continuous?.targetBranch ?? "dev";
 	const dir = join(state, "integration", batch.id);
 	const marker = join(dir, "candidate.json");
 	const candidateTree = join(dir, "worktree");
@@ -2725,7 +2726,7 @@ export async function integrateReady(
 					)
 				)
 					throw Error(
-						"Dev publication requires reconciliation with the original intent",
+						"Publication to " + targetBranch + " requires reconciliation with the original intent",
 					);
 				const { nativeVerdicts: _proofs, ...pendingRequest } = pending;
 				publication = await exchange(
@@ -2735,7 +2736,7 @@ export async function integrateReady(
 				);
 				if (publication.sha !== candidate.sha)
 					throw Error(
-						"Dev publication requires reconciliation with the confirmed revision",
+						"Publication to " + targetBranch + " requires reconciliation with the confirmed revision",
 					);
 				await atomicJson(publishReceipt, publication);
 			}
@@ -2745,7 +2746,7 @@ export async function integrateReady(
 			(pending && pending.expected !== (seed.dev ?? ""))
 		) {
 			throw Error(
-				"Dev publication requires reconciliation with the current branch",
+				"Publication requires reconciliation with current " + targetBranch,
 			);
 		}
 		const verifyBatchDependencies = async () => {
@@ -2988,7 +2989,7 @@ export async function integrateReady(
 							}
 						: {}),
 					input:
-						"You are deciding whether to publish this exact tested candidate to dev. Evaluate implementation, test outcomes, and proposed integration. Return PASS or FAIL on the first line, followed by reasons. After approval the publisher reruns the suite, creates a PR targeting dev for the exact candidate, performs the guarded fast-forward dev push, and verifies GitHub reports that PR merged. PR and merge receipts are publication results, not prerequisites for this approval. Closing the issue and cleanup also follow publication." +
+						`You are deciding whether to publish this exact tested candidate to ${targetBranch}. Evaluate implementation, test outcomes, and proposed integration. Return PASS or FAIL on the first line, followed by reasons. After approval the publisher reruns the suite, creates a PR targeting ${targetBranch} for the exact candidate, performs the guarded fast-forward ${targetBranch} push, and verifies GitHub reports that PR merged. PR and merge receipts are publication results, not prerequisites for this approval. Closing the issue and cleanup also follow publication.` +
 						(req.cards.some((card) => card.recipeIdentity)
 							? " " + scopedSpecificationReview.trimEnd()
 							: "") +
@@ -3082,7 +3083,7 @@ export async function integrateReady(
 						candidate.sha +
 						"`. Next: " +
 						(batchPassed
-							? "guarded dev publication."
+							? "guarded " + targetBranch + " publication."
 							: "failure diagnosis."),
 					{
 						purpose: "review",
@@ -3117,7 +3118,7 @@ export async function integrateReady(
 			await atomicJson(join(dir, "publication-intent.json"), { ...publish, ...(nativeVerdicts ? { nativeVerdicts } : {}) });
 			publication = await exchange(store, publish, signal);
 			if (publication.sha !== candidate.sha)
-				throw Error("Publisher returned a different dev revision");
+				throw Error("Publisher returned a different " + targetBranch + " revision");
 			await atomicJson(publishReceipt, publication);
 			published = true;
 		}
@@ -3130,7 +3131,7 @@ export async function integrateReady(
 			const summary =
 				"Integrated " +
 				e.sha.slice(0, 12) +
-				" into dev at " +
+				" into " + targetBranch + " at " +
 				candidate!.sha.slice(0, 12) +
 				". The full configured test suite passed.";
 			await atomicJson(join(directory(state, e.issue), "result.json"), {
@@ -3154,7 +3155,7 @@ export async function integrateReady(
 					"await-site:" + candidate!.sha,
 					"Integrator published tested candidate `" +
 						candidate!.sha +
-						"` to dev. Deployment acceptance is pending before closure.",
+						"` to " + targetBranch + ". Deployment acceptance is pending before closure.",
 				);
 				while (
 					!(await deploymentVerified(
@@ -3272,7 +3273,7 @@ export async function integrateReady(
 			}
 			return;
 		}
-		// Preserve active state on uncertain publication and recover against remote dev after restart.
+		// Preserve active state on uncertain publication and recover against the publication branch after restart.
 		if (signal.aborted) return;
 		if (err instanceof ProfileLookupUnavailable) {
 			await delay(10000, undefined, { signal }).catch(() => {});

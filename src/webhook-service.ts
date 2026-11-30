@@ -166,7 +166,7 @@ export async function consume(
 			task.title,
 			task.body,
 			task.kind,
-			topic.defaultClass,
+			topic.continuous?.defaultClass ?? topic.defaultClass,
 		);
 		return card?.kind === "development" ? card.files : [];
 	};
@@ -270,7 +270,7 @@ export async function consume(
 				task.title,
 				task.body,
 				task.kind,
-				topic.defaultClass,
+				topic.continuous?.defaultClass ?? topic.defaultClass,
 			);
 			if (
 				card?.kind === "development" &&
@@ -352,7 +352,7 @@ export async function consume(
 						execution.title,
 						execution.body,
 						execution.kind,
-						topic.defaultClass,
+						topic.continuous?.defaultClass ?? topic.defaultClass,
 					);
 					if (card?.kind !== "development")
 						throw Error(
@@ -514,7 +514,7 @@ export async function consume(
 						event.title,
 						event.body,
 						event.kind,
-						topic.defaultClass,
+						topic.continuous?.defaultClass ?? topic.defaultClass,
 					);
 					if (card) beginDashboard(state, event.issue, card.kind);
 				}
@@ -753,6 +753,8 @@ async function main() {
 	const secret = shared ? "" : (await readFile(required("JAM_WEBHOOK_SECRET_FILE"), "utf8")).trim();
 	if (!shared && !secret) throw new Error("Missing signing secret");
 	if (shared && shared.server !== serverIdentity(state)) throw Error("Shared App consumer does not match installed identity");
+	if (shared?.byId.has(1448506403) && !shared.continuous)
+		throw Error("The migrated repository requires explicit continuous Task enrollment");
 	const testFile = process.env.JAM_TEST_STRUCTURED_PROFILE_FILE;
 	if ((process.env.JAM_CI_ONBOARDING_SCOPE || process.env.JAM_CI_STRUCTURED_CONFIG) && !testFile)
 		throw Error("CI requires its qualified structured Test profile");
@@ -781,6 +783,30 @@ async function main() {
 	if (shared && [...routes.values()].some(({ topic }) =>
 		shared.byId.get(topic.repoId)?.name !== topic.repository || shared.connection.installation !== topic.installation))
 		throw Error("Existing routes do not match the shared App consumer profile");
+	const bindContinuous = (route: TopicRuntime) => {
+		if (!shared?.continuous) return;
+		const binding = shared.byId.get(route.topic.repoId);
+		if (!binding || binding.name !== route.topic.repository || shared.connection.installation !== route.topic.installation ||
+			(route.topic.defaultClass ?? "development") !== shared.continuous.defaultClass ||
+			process.env.JAM_DEV_STRUCTURED_BINDING_FILE || process.env.JAM_SANDBOX_STRUCTURED_BINDING_FILE ||
+			process.env.JAM_NATIVE_DURABLE_REPOSITORY === route.topic.repository ||
+			process.env.JAM_NATIVE_VERDICT_REPOSITORY === route.topic.repository)
+			throw Error("Continuous Task receiver differs from its dedicated enrollment");
+		const scope = {
+			server: shared.server, app: shared.connection.app, account: shared.connection.account,
+			installation: shared.connection.installation,
+			repoId: binding.id, repository: binding.name, generation: binding.generation,
+			targetBranch: shared.continuous.targetBranch, defaultClass: shared.continuous.defaultClass,
+		};
+		route.journal.registerContinuousTasks(scope, shared.continuous.history);
+		route.topic.continuous = scope;
+	};
+	if (shared?.continuous) {
+		if (routes.size !== 1) throw Error("Continuous Task receiver requires one restored repository");
+		for (const route of routes.values()) bindContinuous(route);
+	} else if ([...routes.values()].some(route => route.journal.hasContinuousEnrollment())) {
+		throw Error("The restored journal requires its explicit continuous Task enrollment");
+	}
 	const admissions = new TaskAdmission();
 	const routedLedger = shared && new RoutedDeliveryLedger(join(state, "routed-delivery.sqlite"));
 	const routed = shared && routedLedger ? {
@@ -791,7 +817,7 @@ async function main() {
 			placements: shared.byId, retired, secret: shared.forwardingKey,
 			ready: repo => routes.has(topicKey(shared.connection.installation, repo)),
 			verifyGrant: async scope => Boolean(await shared.mint(scope.installation, scope.repo, "read")),
-		}, routedIntake(routes, routedLedger, undefined, admissions, shared.pilot, shared.cohort)),
+		}, routedIntake(routes, routedLedger, undefined, admissions, shared.pilot, shared.cohort, Boolean(shared.continuous))),
 	} : undefined;
 
 	const stop = new AbortController();
@@ -823,10 +849,10 @@ async function main() {
 		const abort = new AbortController(),
 			signal = AbortSignal.any([abort.signal, stop.signal]);
 		const task = withoutEnvironmentAuthority(async () => {
+			bindContinuous(route);
 			verifyOwnPilotJournal(route);
 			if (!devStages.has(route) && !sandboxStages.has(route)) await prepareDevStage(route);
       const devStage = devStages.get(route);
-      await admissions.recover([route]);
 			const structuredStage = sandboxStages.get(route);
 			const durable = process.env.JAM_NATIVE_DURABLE_REPOSITORY === route.topic.repository;
 			if (durable && (!shared?.cohort || !usesDependencies(route.topic) || devStage || structuredStage))
@@ -838,13 +864,17 @@ async function main() {
 				start: () => PersistentNativeLead.start({ state: route.state, cwd: route.topic.cwd, signal, model: "opus", effort: "medium", durableReports: true,
 					typedOutcomes: process.env.JAM_NATIVE_TYPED_OUTCOMES === route.topic.repository }),
 			} : undefined;
-			const tasks = [
-				consume(route, signal, nativeTransport, devStage, undefined, structuredStage),
-				publishTimeline(route.state, route.topic, signal),
-				deliverConnectionNotice(route, signal),
-        ...(devStage ? [consumeDevLeo(route, signal)] : []),
-			];
+			const tasks: Promise<void>[] = [];
 			try {
+				signal.throwIfAborted();
+				await admissions.recover([route]);
+				signal.throwIfAborted();
+				tasks.push(
+					consume(route, signal, nativeTransport, devStage, undefined, structuredStage),
+					publishTimeline(route.state, route.topic, signal),
+					deliverConnectionNotice(route, signal),
+					...(devStage ? [consumeDevLeo(route, signal)] : []),
+				);
 				await Promise.all(tasks);
 			} finally {
 				abort.abort();

@@ -23,6 +23,8 @@ async function fixture(t) {
 		"export function brokerFiles(){throw Error('unexpected new dispatch')}",
 	);
 	await writeFile(join(compiled, "profile-card.js"), "");
+	await writeFile(join(compiled, "continuous-task.js"), "");
+	await writeFile(join(compiled, "continuous-task-ledger.js"), "");
 	const source = fileURLToPath(new URL("..", import.meta.url));
 	execFileSync(process.execPath, [
 		join(source, "scripts/install-publisher-layout.mjs"), source, compiled,

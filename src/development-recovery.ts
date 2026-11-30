@@ -151,7 +151,7 @@ export async function inspectDevelopmentRecovery(
 		event.title,
 		event.body,
 		event.kind,
-		topic.defaultClass,
+		topic.continuous?.defaultClass ?? topic.defaultClass,
 	);
 	if (card?.kind !== "development" || !card.files.length) return;
 	const original = await originalDevelopmentContract(folder);

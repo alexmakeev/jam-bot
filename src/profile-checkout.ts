@@ -1,4 +1,6 @@
 import { atomicJson, claimJson, readJson } from "./storage.js";
+import { brokerRequestId, orderJsonFields } from "./continuous-task.js";
+import { recordContinuousTaskRequest } from "./continuous-task-ledger.js";
 import type { TaskApproval } from "./task-approval.js";
 import { execFile } from "node:child_process";
 import {
@@ -251,14 +253,6 @@ const present = async (path: string) =>
 		},
 	);
 
-function canonical(key: string, value: unknown): unknown {
-	if (value && typeof value === "object" && !Array.isArray(value)) {
-		return Object.fromEntries(
-			Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-		);
-	}
-	return value;
-}
 
 async function promote(source: string, destination: string) {
 	try {
@@ -275,7 +269,7 @@ async function promote(source: string, destination: string) {
 }
 
 export const brokerReplyFingerprint = (reply: unknown) =>
-	createHash("sha256").update(JSON.stringify(reply, canonical)).digest("hex");
+	createHash("sha256").update(JSON.stringify(reply, orderJsonFields)).digest("hex");
 
 export class CombinedValidationFailure extends Error {
 	constructor(
@@ -303,17 +297,9 @@ export async function exchange(
 		!["project-profile", "publication-status"].includes(request.action) &&
 		(request.action !== "seed" || Boolean(request.scope));
 	const digest = createHash("sha256")
-		.update(JSON.stringify(request, canonical))
+		.update(JSON.stringify(request, orderJsonFields))
 		.digest("hex");
-	const id = durable
-		? [
-				digest.slice(0, 8),
-				digest.slice(8, 12),
-				digest.slice(12, 16),
-				digest.slice(16, 20),
-				digest.slice(20, 32),
-			].join("-")
-		: randomUUID();
+	const id = durable ? brokerRequestId(digest) : randomUUID();
 	const dir = join(root, id),
 		stage = join(root, ".prepared-" + id);
 	const ledger = join(dirname(repository), "broker-requests", digest);
@@ -384,6 +370,7 @@ export async function exchange(
 		if (onSubmitted) onSubmitted(await submission(), true);
 		return value(previous);
 	}
+	recordContinuousTaskRequest(join(dirname(repository), "intake.sqlite"), request);
 	if (!(await present(dir))) {
 		if (!(await present(stage))) {
 			if (durable && (await present(intent))) {

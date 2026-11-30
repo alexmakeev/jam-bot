@@ -24,7 +24,7 @@ const hostModules = [
   "unit-reporter.mjs",
   "validation-recovery.mjs",
 ];
-const compiledModules = ["broker-approval.js", "profile-card.js", "project-values-reader.js"];
+const compiledModules = ["broker-approval.js", "continuous-task.js", "continuous-task-ledger.js", "profile-card.js", "project-values-reader.js"];
 const onboardingModules = [
   "app-publisher-credential.mjs",
   "app-publisher-git-helper.mjs",

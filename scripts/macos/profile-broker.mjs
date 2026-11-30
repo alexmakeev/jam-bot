@@ -14,17 +14,33 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, readFile, readdir, realpath, lstat, rename, rm, rmdir, writeFile, mkdtemp, copyFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const run = promisify(execFile);
 const root = await realpath(process.argv[2]);
-const config = JSON.parse(await readFile(process.argv[3], 'utf8'));
+const configurationPath = await realpath(process.argv[3]);
+const config = JSON.parse(await readFile(configurationPath, 'utf8'));
 const projects = projectRecipes(config);
 const ciPublisher = config.ciPublisher;
 if (config.scopedPublisher && ciPublisher) throw Error('Publisher authority has two modes');
 const scopedPublisher = config.scopedPublisher ?? ciPublisher;
 const scopedProject = scopedPublisher && projects[scopedPublisher.scope?.repo];
+const continuous = scopedPublisher?.continuous;
+if (continuous !== undefined) {
+  const configInfo = await lstat(configurationPath);
+  if (!continuous || Object.keys(continuous).length !== 3 ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(continuous.server ?? '') ||
+      !['assignment','consultation','development'].includes(continuous.defaultClass) ||
+      typeof continuous.journalPath !== 'string' || !isAbsolute(continuous.journalPath) ||
+      configInfo.uid !== process.getuid?.() || !configInfo.isFile() || configInfo.nlink !== 1 || (configInfo.mode & 0o022) ||
+      ciPublisher || scopedPublisher.targetBranch !== 'main' || !scopedPublisher.appCredential ||
+      scopedProject?.controlledIssue !== undefined || scopedProject?.controlledIssueId !== undefined ||
+      scopedProject?.controlledCohort !== undefined || scopedProject?.releaseProfile?.profileRef !== 'main')
+    throw Error('Invalid continuous Task publisher enrollment');
+  if ([continuous.journalPath,dirname(configurationPath)].some(path=>!relative(root,path).startsWith('../')))
+    throw Error('Continuous Task authority must be outside the request exchange');
+}
 const testEnrollment = ciPublisher && await (async()=>{
   if (typeof ciPublisher.enrollmentFile !== 'string' || !ciPublisher.enrollmentFile.startsWith('/') ||
       await realpath(ciPublisher.enrollmentFile) !== ciPublisher.enrollmentFile)
@@ -55,7 +71,7 @@ if (ciPublisher && (ciPublisher.appCredential || ciPublisher.scope?.repo !== 'al
   throw Error('Invalid isolated Test publisher scope');
 if (scopedPublisher && ((!ciPublisher && !scopedPublisher.appCredential) || Object.keys(projects).length !== 1 || !scopedProject ||
   scopedProject.releaseProfile?.repoId !== scopedPublisher.scope?.repoId ||
-  (!cohort && (!Number.isSafeInteger(scopedProject.controlledIssue) || scopedProject.controlledIssue < 1)) ||
+  (!continuous && !cohort && (!Number.isSafeInteger(scopedProject.controlledIssue) || scopedProject.controlledIssue < 1)) ||
   scopedProject.autoDeployCalculator || scopedProject.autoDeploySum ||
   Object.keys(config.profileReaders ?? {}).length))
   throw Error('Invalid scoped publisher project');
@@ -68,6 +84,15 @@ for (const project of Object.values(projects)) {
     throw Error('Mac CI advisers cannot serve another publisher profile');
   }
 }
+const continuousScope = continuous && {
+  server: continuous.server,
+  app: scopedPublisher.appCredential.reference.app, account: scopedPublisher.appCredential.reference.account,
+  installation: scopedPublisher.appCredential.reference.installation, generation: scopedPublisher.appCredential.reference.generation,
+  repoId: scopedPublisher.scope.repoId, repository: scopedPublisher.scope.repo, targetBranch:scopedPublisher.targetBranch,
+  defaultClass: continuous.defaultClass,
+};
+const ledger = continuous && (await import('./runtime/continuous-task-ledger.js')).verifyContinuousTaskLedger;
+if (ledger) ledger(continuous.journalPath,continuousScope,[],'authorize');
 const scopedTransport = scopedPublisher
   ? await (await import('../ci-onboarding/publisher-transport.mjs')).openCiPublisher(scopedPublisher)
   : undefined;
@@ -131,8 +156,9 @@ async function regular(path,limit) {
   const st=await lstat(path);
   if (!st.isFile() || st.nlink!==1 || st.size>limit) throw Error('Invalid broker input file');
 }
-async function authorizedFiles(req){
+async function authorizedFiles(req,recovery=false){
   if (!Array.isArray(req.cards)||req.cards.length<1||req.cards.length>15) throw Error('Invalid work cards');
+  if (ledger) ledger(continuous.journalPath,continuousScope,req.cards,recovery?'recover':'operation',req);
   const allowed=new Set();
   for(const card of req.cards){
     if(!Number.isSafeInteger(card.issue)||card.issue<1)throw Error('Invalid issue');
@@ -147,10 +173,18 @@ async function authorizedFiles(req){
       createHash('sha256').update(JSON.stringify([issue.title, issue.body??''])).digest('hex') !== testEnrollment.content))
       throw Error('Isolated Test issue identity or content changed');
     if(transition && req.repo===ownRepository && issue.id!==transition.issueId)throw Error('Own pilot issue identity changed');
-    const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'));
+    const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'),
+      continuous ? {defaultClass:continuous.defaultClass,recovery} : undefined);
     for(const path of paths)allowed.add(path);
   }
+  if (ledger) ledger(continuous.journalPath,continuousScope,req.cards,recovery?'recover':'operation',req);
   return allowed;
+}
+
+async function reconcileContinuousPublication(req) {
+  await authorizedFiles(req,true);
+  await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
+  return {sha:req.sha,alreadyPublished:true,awaitDeployment:false};
 }
 
 function requiresLiveAcceptance(req){
@@ -194,6 +228,7 @@ async function execute(dir) {
   if (!Object.hasOwn(projects,req.repo)) throw Error('Repository outside publisher scope');
   if(req.action==='publication-status'){
     if(!sha(req.sha))throw Error('Invalid publication revision');
+    if (continuous) return reconcileContinuousPublication(req);
     await authorizedFiles(req);
     await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
     return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
@@ -249,6 +284,8 @@ async function execute(dir) {
       return {sha:await git(temp,['rev-parse','refs/heads/seed']),dev:targetHead};
     }
     if (!['test-red','test-head','test','publish'].includes(req.action) || !sha(req.sha) || !sha(req.base) || !(req.expected===''||sha(req.expected))) throw Error('Invalid candidate');
+    if (continuous && req.action==='publish' && targetHead===req.sha)
+      return reconcileContinuousPublication(req);
     const files=await authorizedFiles(req);
     if(req.action==='publish' && targetHead===req.sha) {
       const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi,targetBranch});
@@ -260,20 +297,26 @@ async function execute(dir) {
     await git(temp,['fetch','--no-tags',bundle,'refs/heads/export:refs/heads/candidate']);
     if(await git(temp,['rev-parse','refs/heads/candidate'])!==req.sha)throw Error('Candidate object mismatch');
     await git(temp,['merge-base','--is-ancestor',req.base,req.sha]);
-    await verifyCandidateScope(args=>git(temp,args),req,files);
+    await verifyCandidateScope(args=>git(temp,args),req,files,{regularFilesOnly:Boolean(continuous)});
     const tree=join(temp,'code');await git(temp,['worktree','add','--detach',tree,req.action==='test-red'?req.base:req.sha]);
     if(req.action==='test-red')await overlayRedTests(args=>git(temp,args),args=>git(tree,args),req.sha);
     const filesForCandidate=(await git(tree,['ls-files','-z'])).split('\0').filter(Boolean);
     const {tests,log}=await testCandidate({project:projects[req.repo],tree,files:filesForCandidate,stage:req.action,
       sha:req.sha,base:req.base,name:'jam-check-'+basename(dir),approvedIssues:req.cards.map(card=>card.issue)});
     if(req.action==='publish') {
-      await authorizedFiles(req);
+      const verifyWrite = async () => {
+        await authorizedFiles(req);
+        if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+      };
+      await verifyWrite();
       if (!scopedTransport) {
         await queueCalculator(projects[req.repo],req);
         await queueSandbox(projects[req.repo],req);
       }
       if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
-      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi,targetBranch});
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,
+        git:args=>git(temp,args),api:prApi,targetBranch,beforeWrite:continuous?verifyWrite:undefined});
+      if (continuous) await verifyWrite();
       await git(temp,['push','--force-with-lease='+targetRef+':'+req.expected,'origin',req.sha+':'+targetRef]);
       await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi,{targetBranch});
       if(!(await git(temp,['ls-remote','origin',targetRef])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
@@ -301,6 +344,14 @@ async function recoverClaim(dir,id){
       !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req) || !testRequestAllowed(req)) return storeUncertain(dir);
   const staged=join(dir,'answer.tmp');
   const pending=await readFile(staged,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;});
+  if (continuous && req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)) {
+    const value=await reconcileContinuousPublication(req).catch(()=>null);
+    if(!value)return storeUncertain(dir);
+    const reconciled=join(dir,'reconciled.tmp');
+    await writeFile(reconciled,JSON.stringify({ok:true,value}),{mode:0o600,flag:'wx'});
+    await rename(reconciled,join(dir,'answer.json'));
+    return;
+  }
   if(pending){
     try{const result=JSON.parse(pending);if(typeof result.ok!=='boolean')throw Error('Incomplete answer');}
     catch{return storeUncertain(dir);}
