@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdtemp, open, realpath, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
+const defaultSeedLimit = 32 * 1024 * 1024;
+export const vsemuSeedLimit = 128 * 1024 * 1024;
 const outputs = new Map([
   ["answer.json",4 * 1024 * 1024],
-  ["seed.bundle",32 * 1024 * 1024],
+
   ["workspace-reads.jsonl",2 * 1024 * 1024],
   ["progress.json",512 * 1024],
 ]);
@@ -47,11 +50,54 @@ async function privateFile(path, bytes, group) {
   } finally { await descriptor.close(); }
 }
 
+async function streamSeed(path, destination, limit, group) {
+  const source = await open(path,sourceFlags);
+  try {
+    const before = await source.stat({bigint:true});
+    if (!before.isFile() || before.nlink!==1n || before.uid!==0n || (before.mode & 0o022n))
+      throw Error("Unsafe host output source");
+    if (before.size>BigInt(limit)) throw Error("Seed bundle exceeds configured byte limit");
+    const output = await open(destination,(newFileFlags & ~constants.O_WRONLY) | constants.O_RDWR,0o600);
+    try {
+      const initial = await output.stat();
+      if (!initial.isFile() || initial.nlink!==1 || initial.uid!==0 || (initial.mode & 0o077))
+        throw Error("Unsafe private host exchange stage");
+      const digest = createHash("sha256");
+      let bytes = 0n;
+      for await (const chunk of source.createReadStream({autoClose:false,highWaterMark:64*1024})) {
+        bytes += BigInt(chunk.length);
+        if (bytes>before.size || bytes>BigInt(limit)) throw Error("Seed bundle source changed");
+        digest.update(chunk);
+        await output.writeFile(chunk);
+      }
+      const after = await source.stat({bigint:true});
+      if (bytes!==before.size || after.size!==before.size || after.mode!==before.mode || after.uid!==before.uid ||
+          after.gid!==before.gid || after.nlink!==before.nlink || after.mtimeNs!==before.mtimeNs ||
+          after.ctimeNs!==before.ctimeNs)
+        throw Error("Seed bundle source changed");
+      const verified = createHash("sha256");
+      let outputSize = 0n;
+      for await (const chunk of output.createReadStream({autoClose:false,start:0,highWaterMark:64*1024})) {
+        outputSize += BigInt(chunk.length);
+        if (outputSize>bytes) throw Error("Seed bundle output changed");
+        verified.update(chunk);
+      }
+      const sha256 = digest.digest("hex");
+      if (outputSize!==bytes || verified.digest("hex")!==sha256) throw Error("Seed bundle output changed");
+      await output.chown(0,group);
+      await output.chmod(0o640);
+      await output.sync();
+      return {sha256,size:Number(bytes)};
+    } finally { await output.close(); }
+  } finally { await source.close(); }
+}
+
 // Bind the original receiver-owned request inode. Root stages bytes outside the
 // receiver's writable directory and publishes only the four exchange outputs.
-export async function withReceiverExchangeOutputs({root,dir,uid,gid}, action) {
+export async function withReceiverExchangeOutputs({root,dir,uid,gid,seedLimit=defaultSeedLimit}, action) {
   if (process.platform!=="linux" || process.getuid?.()!==0 || dirname(dir)!==root || !knownRequest.test(basename(dir)))
     throw Error("Cross-UID broker output requires its dedicated Linux root publisher");
+  if (seedLimit!==defaultSeedLimit && seedLimit!==vsemuSeedLimit) throw Error("Invalid scoped seed bundle limit");
   const parent=dirname(root), temporary=tmpdir();
   const [parentInfo,temporaryInfo] = await Promise.all([lstat(parent),lstat(temporary)]);
   if (!parentInfo.isDirectory() || parentInfo.uid!==0 || (parentInfo.mode & 0o022) || await realpath(parent)!==parent ||
@@ -91,7 +137,13 @@ export async function withReceiverExchangeOutputs({root,dir,uid,gid}, action) {
     return await action({
       publish,
       async request() { return JSON.parse(await inputFile(join(target,"request.json"),3*1024*1024,uid,gid)); },
-      async seed(path) { await publish("seed.bundle",await inputFile(path,outputs.get("seed.bundle"))); },
+      async seed(path) {
+        const staged=join(privateStage,String(outputIndex++));
+        const bundle=await streamSeed(path,staged,seedLimit,gid);
+        await assertPlacement();
+        await rename(staged,join(target,"seed.bundle"));
+        return bundle;
+      },
       async discardClaim() {
         await assertPlacement();
         await unlink(join(target,"answer.tmp")).catch(error=>{if(error.code!=="ENOENT")throw error;});

@@ -6,7 +6,7 @@ import {fetchValidationBase,overlayRedTests,verifyCandidateScope} from './git-sc
 import {consultAll,selectedConsultants,consultantProfiles} from './consultants.mjs';
 import {consultantWorkspace} from './consultant-workspace.mjs';
 import {recoverValidation} from './validation-recovery.mjs';
-import {withReceiverExchangeOutputs} from './receiver-exchange.mjs';
+import {vsemuSeedLimit,withReceiverExchangeOutputs} from './receiver-exchange.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {calculatorRepo,queueCalculator,reconcileCalculator,sandboxRepo,queueSandbox,reconcileSandbox} from './calculator-deployment.mjs';
 import {allowsCohortRequest,developmentRecipe,developmentRecipePredecessor,projectRecipes,scopedIssueCohort,testCandidate} from './profile-recipes.mjs';
@@ -51,7 +51,7 @@ if (continuous !== undefined) {
 if (Object.values(projects).some(project=>project.recipe==='vsemu-vue-site-v1') && (!vsemuProfile || !continuous))
   throw Error('Vsemu validation requires its explicit continuous App publisher');
 const receiverOutput = (dir,action) => otherReceiver
-  ? withReceiverExchangeOutputs({root,dir,uid:continuous.trustedReceiverUid,gid:continuous.trustedReceiverGid},action)
+  ? withReceiverExchangeOutputs({root,dir,uid:continuous.trustedReceiverUid,gid:continuous.trustedReceiverGid,seedLimit:vsemuProfile?vsemuSeedLimit:undefined},action)
   : action(undefined);
 const vsemuPolicy = vsemuProfile && await import('./runtime/vsemu-validation.js');
 const testEnrollment = ciPublisher && await (async()=>{
@@ -104,7 +104,8 @@ const continuousScope = continuous && {
   repoId: scopedPublisher.scope.repoId, repository: scopedPublisher.scope.repo, targetBranch:scopedPublisher.targetBranch,
   defaultClass: continuous.defaultClass,
 };
-const verifyLedger = continuous && (await import('./runtime/continuous-task-ledger.js')).verifyContinuousTaskLedger;
+const continuousLedger = continuous && await import('./runtime/continuous-task-ledger.js');
+const verifyLedger = continuousLedger && continuousLedger.verifyContinuousTaskLedger;
 const ledger = verifyLedger && ((path,scope,cards,purpose,operation)=>
   verifyLedger(path,scope,cards,purpose,operation,continuous.trustedReceiverUid));
 if (ledger) ledger(continuous.journalPath,continuousScope,[],'authorize');
@@ -288,6 +289,10 @@ async function execute(dir,output) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(req.repo)) throw Error('Repository outside publisher scope');
   await requireUnheld(req.repo);
   if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+  if(req.seedRecovery!==undefined){
+    if(!vsemuProfile || !continuousLedger)throw Error('Seed recovery requires its dedicated Vsemu publisher');
+    continuousLedger.verifyContinuousSeedRetry(continuous.journalPath,continuousScope,req,continuous.trustedReceiverUid);
+  }
   if(req.action==='project-profile'){
     if (!Object.hasOwn(projects,req.repo) && config.profileReaders?.[req.repo] !== req.repoId) throw Error('Repository outside profile reader scope');
     if(!Number.isSafeInteger(req.repoId)||req.repoId<=0)throw Error('Missing repository identity');
@@ -366,14 +371,24 @@ async function execute(dir,output) {
     const targetHead=remote.split(/\s+/)[0] || '';
     if((scopedTransport || projects[req.repo].controlledIssue!==undefined) && !sha(targetHead))throw Error('Publisher requires an existing '+targetBranch+' ref');
     if (req.action==='seed') {
+      if(req.seedRecovery && targetHead!==req.expected)throw Error('Recovered seed target moved from its authorized main revision');
       const source=targetHead?targetBranch:(await gh('repos/'+req.repo)).default_branch;
       await git(temp,['fetch','--no-tags','origin','refs/heads/'+source+':refs/heads/seed']);
+      const seedHead=await git(temp,['rev-parse','refs/heads/seed']);
+      if(req.seedRecovery && seedHead!==req.expected)throw Error('Recovered seed fetch moved from its authorized main revision');
       const bundle=join(temp,'seed.bundle');
       await git(temp,['bundle','create',bundle,'refs/heads/seed']);
-      if (output) await output.seed(bundle);
-      else await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
+      if(req.seedRecovery){
+        if((await gh('repos/'+req.repo+'/git/ref/heads/'+targetBranch)).object?.sha!==req.expected)
+          throw Error('Recovered seed target moved before handoff');
+        await requireUnheld(req.repo);
+        if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+        continuousLedger.verifyContinuousSeedRetry(continuous.journalPath,continuousScope,req,continuous.trustedReceiverUid);
+      }
+      const bundleProof=output ? await output.seed(bundle) : undefined;
+      if(!output)await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
       // The exchange's legacy dev field carries the target head used as the lease.
-      return {sha:await git(temp,['rev-parse','refs/heads/seed']),dev:targetHead};
+      return {sha:seedHead,dev:targetHead,...(bundleProof?{bundle:bundleProof}:{})};
     }
     if (!['test-red','test-head','test','publish'].includes(req.action) || !sha(req.sha) || !sha(req.base) || !(req.expected===''||sha(req.expected))) throw Error('Invalid candidate');
     if (continuous && req.action==='publish' && targetHead===req.sha)

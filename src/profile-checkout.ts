@@ -1,11 +1,13 @@
 import { atomicJson, claimJson, readJson } from "./storage.js";
 import { brokerRequestId, orderJsonFields } from "./continuous-task.js";
-import { recordContinuousTaskRequest } from "./continuous-task-ledger.js";
+import { continuousSeedRetry, recordContinuousTaskRequest } from "./continuous-task-ledger.js";
 import type { VsemuBrowserLease } from "./vsemu-browser-binding.js";
 import type { TaskApproval } from "./task-approval.js";
+import { constants } from "node:fs";
 import { execFile } from "node:child_process";
 import {
 	mkdir,
+	open,
 	readFile,
 	writeFile,
 	rename,
@@ -97,6 +99,7 @@ interface Request {
 	sha?: string;
 	base?: string;
 	expected?: string;
+	seedRecovery?: string;
 	artifact?: {digest: string; tree: string};
 	cards?: { issue: number; approval: TaskApproval; recipeIdentity?: string }[];
 }
@@ -198,6 +201,7 @@ export function requireWorkspaceInspection(
 	}
 }
 export interface BrokerResult {
+	bundle?: {sha256: string; size: number};
 	sha: string;
 	markdown?: string;
 	owner?: string;
@@ -277,6 +281,33 @@ async function promote(source: string, destination: string) {
 
 export const brokerReplyFingerprint = (reply: unknown) =>
 	createHash("sha256").update(JSON.stringify(reply, orderJsonFields)).digest("hex");
+
+async function copyVerifiedSeedBundle(path: string, destination: string, proof: NonNullable<BrokerResult["bundle"]>) {
+	if (!Number.isSafeInteger(proof.size) || proof.size<1 || proof.size>128*1024*1024 ||
+		!/^[a-f0-9]{64}$/.test(proof.sha256)) throw Error("Invalid publisher seed bundle proof");
+	const fd=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+	try {
+		const before=await fd.stat({bigint:true});
+		if (!before.isFile() || before.nlink!==1n || before.uid!==0n || (before.mode & 0o022n) ||
+			before.size!==BigInt(proof.size)) throw Error("Unsafe publisher seed bundle");
+		let size=0;
+		const hash=createHash("sha256");
+		const copy=await open(destination,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
+		try {
+			for await (const chunk of fd.createReadStream({autoClose:false,highWaterMark:64*1024})) {
+				size+=chunk.length;
+				if (size>proof.size) throw Error("Publisher seed bundle changed");
+				hash.update(chunk);
+				await copy.writeFile(chunk);
+			}
+			const after=await fd.stat({bigint:true});
+			if (size!==proof.size || after.ctimeNs!==before.ctimeNs || hash.digest("hex")!==proof.sha256 ||
+				(await copy.stat()).size!==size)
+				throw Error("Publisher seed bundle differs from its verified proof");
+			await copy.sync();
+		} finally {await copy.close();}
+	} finally {await fd.close();}
+}
 
 export class CombinedValidationFailure extends Error {
 	constructor(
@@ -590,13 +621,24 @@ export async function exchange(
 				});
 			}
 			if (result.ok && request.action === "seed") {
-				await git(
-					repository,
-					"fetch",
-					"--no-tags",
-					join(dir, "seed.bundle"),
-					"+refs/heads/seed:refs/remotes/profile/seed",
-				);
+				const bundle=join(dir,"seed.bundle");
+				const value=result.value;
+				if (request.seedRecovery && (value?.sha!==request.expected || value?.dev!==request.expected || !value?.bundle))
+					throw Error("Recovered seed does not match its authorized main revision");
+				const ref="refs/remotes/profile/seed";
+				const fetch=(path: string) => git(repository,"fetch","--no-tags",path,"+refs/heads/seed:"+ref);
+				if (value?.bundle) {
+					const privateStage=await mkdtemp(join(repository,".verified-seed-"));
+					try {
+						const checked=join(privateStage,"seed.bundle");
+						await copyVerifiedSeedBundle(bundle,checked,value.bundle);
+						if (await git(repository,"bundle","list-heads",checked)!==value.sha+" refs/heads/seed")
+							throw Error("Publisher seed bundle advertises a different revision");
+						await fetch(checked);
+						if (await git(repository,"rev-parse",ref)!==value.sha)
+							throw Error("Fetched seed differs from the broker's verified revision");
+					} finally {await rm(privateStage,{recursive:true,force:true});}
+				} else await fetch(bundle);
 				// A scoped checkout must remain reachable even if later fresh seeds move the shared ref.
 				if (durable && result.value?.sha)
 					await git(
@@ -652,7 +694,8 @@ export async function checkout(
 	if (!seed) {
 		seed = await exchange(
 			store,
-			{ action: "seed", repo, scope: "issue:" + issue },
+			{ action: "seed", repo, scope: "issue:" + issue,
+				...continuousSeedRetry(join(state,"intake.sqlite"),repo,issue) },
 			signal,
 		);
 		await atomicJson(path, seed);

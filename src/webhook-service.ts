@@ -19,7 +19,7 @@ import {
 	rmdir,
 	writeFile,
 } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -600,6 +600,37 @@ async function main() {
 		await requireOwnerLock(join(state, "owner.lock"));
 		const { serveBootstrap } = await import("./bootstrap-receiver.js");
 		await serveBootstrap(state);
+		return;
+	}
+	if (cmd === "recover-vsemu-seed") {
+		await requireOwnerLock(join(state,"owner.lock"));
+		if (!action || id) throw Error("Expected one protected seed recovery control");
+		const shared=configuredSharedConsumer();
+		if (!shared?.continuous || shared.byId.size!==1 || shared.server!==serverIdentity(state))
+			throw Error("Seed recovery requires the installed dedicated continuous receiver");
+		const [binding]=shared.byId.values();
+		const route=binding && managedTopicBinding(state,binding.name);
+		if (!route || !binding || route.topic.installation!==shared.connection.installation ||
+			route.topic.repoId!==binding.id || retiredRepositoryIds(process.env).has(binding.id) ||
+			await nativeLeadOccupied(route.state))
+			throw Error("Seed recovery requires the original, stopped managed owner");
+		const migration=new ProjectMigration(state);
+		try {
+			const record=migration.get(binding.id);
+			if (!record || record.phase!=="active" || record.serverId!==shared.server || record.generation!==binding.generation ||
+				record.installation!==route.topic.installation || record.repository!==binding.name)
+				throw Error("Seed recovery needs the active generation's original project");
+		} finally { migration.close(); }
+		const topic={...route.topic,continuous:{server:shared.server,app:shared.connection.app,account:shared.connection.account,
+			generation:binding.generation,repoId:binding.id,repository:binding.name,installation:shared.connection.installation,
+			targetBranch:shared.continuous.targetBranch,defaultClass:shared.continuous.defaultClass}};
+		const {recoverVsemuSeed,vsemuSeedRecovery}=await import("./vsemu-seed-recovery.js");
+		const input=vsemuSeedRecovery.parse(privateControl<unknown>(action));
+		const journal=new Journal(join(route.state,"intake.sqlite"));
+		try {
+			console.log(JSON.stringify(await recoverVsemuSeed(input,{state:route.state,
+				exchange:required("JAM_PROFILE_EXCHANGE"),bundle:join(dirname(action),"seed.bundle")},topic,journal)));
+		} finally { journal.db.close(); }
 		return;
 	}
 	if (cmd === "stage-managed-topic-restore" || cmd === "release-managed-topic-restore") {

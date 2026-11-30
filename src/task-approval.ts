@@ -120,14 +120,17 @@ export async function validateTaskApproval(
 		read: appReader,
 		write: issueClient,
 	},
+	readOnlyReview?: "seed-recovery",
 ) {
+	if (readOnlyReview && (lockIfNeeded || !topic.continuous || !approval.continuous))
+		throw new TaskApprovalDenied("Seed recovery requires an existing locked continuous Task");
 	if (approval.continuous && !topic.continuous)
 		throw new TaskApprovalDenied("Missing installed continuous Task enrollment");
 	const verifyAdmission = () => {
 		if (topic.continuous) {
 			try {
 				verifyContinuousTaskLedger(join(dirname(topic.cwd), "intake.sqlite"), topic.continuous,
-					[{issue: number, approval}], lockIfNeeded ? "admit" : "authorize");
+					[{issue: number, approval}], readOnlyReview ?? (lockIfNeeded ? "admit" : "authorize"));
 			} catch (error) {
 				if (error instanceof Error && error.message === "Missing matching active admission in the continuous Task ledger")
 					throw new TaskApprovalDenied(error.message);

@@ -19,8 +19,10 @@ export interface ContinuousBrokerRequest {
 	scope?: string;
 	phase?: string;
 	brokerRequestId?: string;
+	expected?: string;
+	seedRecovery?: string;
 }
-type Purpose = "authorize" | "admit" | "operation" | "recover" | "activate";
+type Purpose = "authorize" | "admit" | "operation" | "recover" | "activate" | "seed-recovery";
 
 function ownedPath(path: string, kind: "file" | "directory", uid: number | undefined, optional = false) {
 	let info;
@@ -100,8 +102,13 @@ function verifyCards(
 		const staged = purpose === "admit" && row?.state === "admitting";
 		const admitted = row?.lockVerified === 1 && ["received","running"].includes(String(row.state));
 		const completeReady = row?.state === "received" && row.workerState === "complete" && row.specCheckpoint === "ready";
-		const held = row && (row.localHold === 1 || ["abandon","abandoned","review"].includes(String(row.workerState)));
+		const seedReview = purpose === "seed-recovery";
+		const held = row && (row.localHold === 1 || ["abandon","abandoned"].includes(String(row.workerState)) ||
+			(row.workerState === "review" && !seedReview));
+		const preCheckoutReview = row?.state === "received" && row.workerState === "review" &&
+			row.specCheckpoint === "starting" && row.workerReason === "Profile broker: Unsafe host output source";
 		if (!row || (!staged && !admitted) || held || !approvalMatches(row, approval) ||
+			(seedReview && !preCheckoutReview) ||
 			(purpose === "authorize" && row.workerState === "complete" && !completeReady) ||
 			((purpose === "recover" || purpose === "activate") && !completeReady) ||
 			(purpose === "operation" && (!operation || !operationMatches(db, row, operation, issue))))
@@ -180,4 +187,58 @@ export function verifyContinuousTaskLedger(
 	} finally {
 		db.close();
 	}
+}
+
+const seedRecoveryTable = "continuous_seed_recoveries";
+
+function activeSeedRecovery(db: DatabaseSync, issue: number, enrollment: string) {
+	if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'").get(seedRecoveryTable)) return;
+	return db.prepare(`SELECT r.digest,r.head FROM continuous_seed_recoveries r JOIN intake i USING(delivery)
+		WHERE i.issue=? AND r.issue=i.issue AND r.issueId=i.issueId AND r.scope=? AND i.action='task'
+		AND i.state='received' AND i.workerState='running' AND i.specCheckpoint='starting'
+		AND i.lockVerified=1 AND i.receipt IS NOT NULL AND i.continuousApproval IS NOT NULL AND i.localHold=0
+		AND NOT EXISTS(SELECT 1 FROM continuous_task_archive a WHERE a.delivery=i.delivery)
+		AND NOT EXISTS(SELECT 1 FROM continuous_task_withdrawals w WHERE w.issue=i.issue OR w.issueId=i.issueId)`)
+		.get(issue,enrollment);
+}
+
+// Only a current worker can turn an audited, read-only retry into a distinct seed request.
+export function continuousSeedRetry(path: string, repo: string, issue: number) {
+	if (!existsSync(path)) return;
+	const db = new DatabaseSync(path,{readOnly:true});
+	try {
+		db.exec("PRAGMA query_only=ON; BEGIN");
+		if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'").get(seedRecoveryTable)) return;
+		inspectTaskLedgerPath(path);
+		const scope = db.prepare("SELECT scope FROM continuous_task_enrollment WHERE singleton=1").get()?.scope;
+		if (typeof scope!=="string" || JSON.parse(scope)[5]!==repo)
+			throw Error("Seed recovery differs from the installed receiver scope");
+		const retry = activeSeedRecovery(db,issue,scope);
+		if (!retry) return;
+		if (!/^[a-f0-9]{64}$/.test(String(retry.digest)) || !/^[a-f0-9]{40}$/.test(String(retry.head)))
+			throw Error("Invalid audited seed recovery");
+		return {seedRecovery:String(retry.digest),expected:String(retry.head)};
+	} finally { db.close(); }
+}
+
+// This proof authorizes only a fresh read of the exact pinned seed, never a publish or retry of a write.
+export function verifyContinuousSeedRetry(path: string, scope: ContinuousTaskScope,
+	request: ContinuousBrokerRequest, trustedReceiverUid?: number) {
+	const matched = /^issue:([1-9][0-9]*)$/.exec(request.scope ?? "");
+	if (request.action!=="seed" || request.repo!==scope.repository || !matched ||
+		Object.keys(request).some(key=>!["action","repo","scope","seedRecovery","expected","brokerRequestId"].includes(key)) ||
+		request.brokerRequestId!==brokerRequestId(operationDigest(request)) ||
+		!/^[a-f0-9]{64}$/.test(request.seedRecovery ?? "") || !/^[a-f0-9]{40}$/.test(request.expected ?? "") ||
+		!Number.isSafeInteger(Number(matched[1])))
+		throw Error("Invalid continuous seed recovery request");
+	const enrollment = continuousScopeKey(scope);
+	inspectTaskLedgerPath(path,trustedReceiverUid);
+	const db = new DatabaseSync(path,{readOnly:true});
+	try {
+		db.exec("PRAGMA query_only=ON; BEGIN");
+		const saved = db.prepare("SELECT scope FROM continuous_task_enrollment WHERE singleton=1").get()?.scope;
+		const row = activeSeedRecovery(db,Number(matched[1]),enrollment);
+		if (saved!==enrollment || !row || row.digest!==request.seedRecovery || row.head!==request.expected)
+			throw Error("Seed recovery has no matching durable receiver authorization");
+	} finally { db.close(); }
 }
