@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, chown, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,7 @@ import test from "node:test";
 test("root delivers only readable scoped results to the pinned nonroot receiver", {
 	skip: process.platform!=="linux" || process.getuid?.()!==0,
 }, async t=>{
-	const {withReceiverExchangeOutputs}=await import(new URL("../../scripts/macos/receiver-exchange.mjs",import.meta.url).href);
+	const {withReceiverExchangeOutputs,vsemuSeedLimit}=await import(new URL("../../scripts/macos/receiver-exchange.mjs",import.meta.url).href);
 	const parent=await realpath(await mkdtemp(join(tmpdir(),"jam-output-")));
 	const previous=process.env.TMPDIR;
 	t.after(async ()=>{
@@ -63,6 +63,37 @@ test("root delivers only readable scoped results to the pinned nonroot receiver"
 	});
 	assert.equal(await readFile(join(dir,"answer.json"),"utf8"),"answer");
 
+	const candidate=join(dir,"candidate.bundle"), large=32*1024*1024+1;
+	await writeFile(candidate,"scoped candidate",{mode:0o600});
+	await chown(candidate,uid,gid);
+	await truncate(candidate,large);
+	await withReceiverExchangeOutputs(scope,async(io:any)=>{
+		await assert.rejects(io.candidate(),/Candidate bundle exceeds configured byte limit/);
+	});
+	let staged:string|undefined;
+	await withReceiverExchangeOutputs({...scope,seedLimit:vsemuSeedLimit},async(io:any)=>{
+		staged=await io.candidate();
+		const copy=await lstat(staged!);
+		assert.equal(copy.uid,0);
+		assert.equal(copy.nlink,1);
+		assert.equal(copy.mode & 0o777,0o600);
+		assert.equal(copy.size,large);
+		assert.notEqual(access(uid,[staged!]).status,0);
+		await writeFile(candidate,"replacement");
+		assert.equal((await lstat(staged!)).size,large);
+		assert.equal((await readFile(staged!)).subarray(0,16).toString(),"scoped candidate");
+	});
+	await assert.rejects(lstat(staged!),{code:"ENOENT"});
+	await truncate(candidate,vsemuSeedLimit+1);
+	await withReceiverExchangeOutputs({...scope,seedLimit:vsemuSeedLimit},async(io:any)=>{
+		await assert.rejects(io.candidate(),/Candidate bundle exceeds configured byte limit/);
+		await rm(candidate);
+		await symlink(source,candidate);
+		await assert.rejects(io.candidate(),{code:"ELOOP"});
+		await rm(candidate);
+		await writeFile(candidate,"wrong owner",{mode:0o600});
+		await assert.rejects(io.candidate(),/Unsafe receiver candidate bundle/);
+	});
 	await link(source,join(hostTemp,"linked-seed"));
 	await withReceiverExchangeOutputs(scope,async(io: any)=>{
 		await assert.rejects(io.seed(source),/Unsafe host output source/);

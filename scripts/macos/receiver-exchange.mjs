@@ -50,13 +50,14 @@ async function privateFile(path, bytes, group) {
   } finally { await descriptor.close(); }
 }
 
-async function streamSeed(path, destination, limit, group) {
+async function streamBundle(path, destination, limit, {uid,gid,group,kind}) {
   const source = await open(path,sourceFlags);
   try {
     const before = await source.stat({bigint:true});
-    if (!before.isFile() || before.nlink!==1n || before.uid!==0n || (before.mode & 0o022n))
-      throw Error("Unsafe host output source");
-    if (before.size>BigInt(limit)) throw Error("Seed bundle exceeds configured byte limit");
+    if (!before.isFile() || before.nlink!==1n || before.uid!==BigInt(uid) ||
+        (gid!==undefined && before.gid!==BigInt(gid)) || (before.mode & 0o022n))
+      throw Error(kind==="Seed" ? "Unsafe host output source" : "Unsafe receiver candidate bundle");
+    if (before.size>BigInt(limit)) throw Error(kind+" bundle exceeds configured byte limit");
     const output = await open(destination,(newFileFlags & ~constants.O_WRONLY) | constants.O_RDWR,0o600);
     try {
       const initial = await output.stat();
@@ -66,7 +67,7 @@ async function streamSeed(path, destination, limit, group) {
       let bytes = 0n;
       for await (const chunk of source.createReadStream({autoClose:false,highWaterMark:64*1024})) {
         bytes += BigInt(chunk.length);
-        if (bytes>before.size || bytes>BigInt(limit)) throw Error("Seed bundle source changed");
+        if (bytes>before.size || bytes>BigInt(limit)) throw Error(kind+" bundle source changed");
         digest.update(chunk);
         await output.writeFile(chunk);
       }
@@ -74,19 +75,21 @@ async function streamSeed(path, destination, limit, group) {
       if (bytes!==before.size || after.size!==before.size || after.mode!==before.mode || after.uid!==before.uid ||
           after.gid!==before.gid || after.nlink!==before.nlink || after.mtimeNs!==before.mtimeNs ||
           after.ctimeNs!==before.ctimeNs)
-        throw Error("Seed bundle source changed");
+        throw Error(kind+" bundle source changed");
       const verified = createHash("sha256");
       let outputSize = 0n;
       for await (const chunk of output.createReadStream({autoClose:false,start:0,highWaterMark:64*1024})) {
         outputSize += BigInt(chunk.length);
-        if (outputSize>bytes) throw Error("Seed bundle output changed");
+        if (outputSize>bytes) throw Error(kind+" bundle output changed");
         verified.update(chunk);
       }
       const sha256 = digest.digest("hex");
-      if (outputSize!==bytes || verified.digest("hex")!==sha256) throw Error("Seed bundle output changed");
-      await output.chown(0,group);
-      await output.chmod(0o640);
-      await output.sync();
+      if (outputSize!==bytes || verified.digest("hex")!==sha256) throw Error(kind+" bundle output changed");
+      if (group!==undefined) {
+        await output.chown(0,group);
+        await output.chmod(0o640);
+        await output.sync();
+      }
       return {sha256,size:Number(bytes)};
     } finally { await output.close(); }
   } finally { await source.close(); }
@@ -137,9 +140,16 @@ export async function withReceiverExchangeOutputs({root,dir,uid,gid,seedLimit=de
     return await action({
       publish,
       async request() { return JSON.parse(await inputFile(join(target,"request.json"),3*1024*1024,uid,gid)); },
+      async candidate() {
+        const staged=join(privateStage,"candidate.bundle");
+        await assertPlacement();
+        await streamBundle(join(target,"candidate.bundle"),staged,seedLimit,{uid,gid,kind:"Candidate"});
+        await assertPlacement();
+        return staged;
+      },
       async seed(path) {
         const staged=join(privateStage,String(outputIndex++));
-        const bundle=await streamSeed(path,staged,seedLimit,gid);
+        const bundle=await streamBundle(path,staged,seedLimit,{uid:0,group:gid,kind:"Seed"});
         await assertPlacement();
         await rename(staged,join(target,"seed.bundle"));
         return bundle;

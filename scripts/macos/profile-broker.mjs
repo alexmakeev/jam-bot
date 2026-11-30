@@ -181,6 +181,12 @@ async function regular(path,limit) {
   const st=await lstat(path);
   if (!st.isFile() || st.nlink!==1 || st.size>limit) throw Error('Invalid broker input file');
 }
+async function candidateBundle(dir,output) {
+  if (output) return output.candidate();
+  const path=join(dir,'candidate.bundle');
+  await regular(path,32*1024*1024);
+  return path;
+}
 async function authorizedFiles(req,recovery=false){
   if (!Array.isArray(req.cards)||req.cards.length<1||req.cards.length>15) throw Error('Invalid work cards');
   if (ledger) ledger(continuous.journalPath,continuousScope,req.cards,recovery?'recover':'operation',req);
@@ -365,7 +371,7 @@ async function execute(dir,output) {
     };
     let workspace;
     try{
-      if(req.workspace){await regular(join(dir,'candidate.bundle'),32*1024*1024);workspace=await consultantWorkspace(req,join(dir,'candidate.bundle'),git,
+      if(req.workspace){workspace=await consultantWorkspace(req,await candidateBundle(dir,output),git,
         testEnrollment?{baseline:testEnrollment.readPaths,approved}:undefined);}
       return await consultAll(selectedConsultants(projects[req.repo].consultants,req.only),req.phase,req.packet,undefined,progress,workspace);
     }finally{
@@ -423,7 +429,7 @@ async function execute(dir,output) {
       return {sha:targetHead,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
     }
     await fetchValidationBase(args=>git(temp,args),req,targetHead,async()=>(await gh('repos/'+req.repo)).default_branch,targetBranch);
-    const bundle=join(dir,'candidate.bundle'); await regular(bundle,32*1024*1024);
+    const bundle=await candidateBundle(dir,output);
     await git(temp,['fetch','--no-tags',bundle,'refs/heads/export:refs/heads/candidate']);
     if(await git(temp,['rev-parse','refs/heads/candidate'])!==req.sha)throw Error('Candidate object mismatch');
     await git(temp,['merge-base','--is-ancestor',req.base,req.sha]);
