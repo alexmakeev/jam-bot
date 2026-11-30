@@ -381,3 +381,65 @@ test("exclusive typed files accept only bounded provider schema correction of th
 	legacy.receive(receipt("one"));
 	assert.throws(()=>legacy.receive(tool("two",valid)),{detail:"artifact-tool"});
 });
+
+test("exclusive initial architect report only settles a bound native wrapper correction", async () => {
+	const { StructuredTurn } = await import("../src/structured-turn.js");
+	const origin = { session:randomUUID(), input:randomUUID(), model, originalTurn:true as const,
+		exclusiveInput:true as const, output:"stage-report-v1" as const, reportCorrection:true as const };
+	const socket = {session_id:origin.session,parent_tool_use_id:null};
+	const owned = {...socket,user_message_uuid:origin.input,user_message_uuids:[origin.input]};
+	const invalid = {report:"malformed"};
+	const valid = {report:{outcome:"artifact",body:"Reviewed architecture"}};
+	const tool = (id:string,input:unknown) => ({...socket,type:"assistant",message:{model,
+		content:[{type:"tool_use",name:"StructuredOutput",id,input}]}});
+	const receipt = (id:string,error=true) => ({...socket,type:"user",message:{role:"user",
+		content:[{type:"tool_result",tool_use_id:id,is_error:error}]}});
+	const result = {...owned,type:"result",structured_output:valid,subtype:"success",is_error:false,stop_reason:"tool_use",
+		terminal_reason:"completed",num_turns:2,queued_turn_count:0,modelUsage:{[model]:{}},permission_denials:[]};
+	const first = {...tool("first",invalid),...owned};
+	const corrected = tool("second",valid);
+	let idleChecks = 0;
+	const turn = new StructuredTurn(origin,new Set(),() => { idleChecks++; });
+	for (const frame of [first,receipt("unrelated",false),receipt("first"),corrected,receipt("second",false)]) {
+		assert.equal(turn.receive(frame),undefined);
+	}
+	assert.equal(turn.receive(result),valid.report.body);
+	assert.equal(idleChecks,1);
+	assert.deepEqual(turn.report?.outcome,{kind:"artifact"});
+
+	const cases = [
+		{frames:[first,receipt("foreign"),corrected],detail:"artifact-tool"},
+		{frames:[first,receipt("first"),receipt("first")],detail:"artifact-rejection-replayed"},
+		{frames:[first,{...receipt("first"),parent_tool_use_id:"child"}],detail:"artifact-rejection-unbound"},
+		{frames:[first,{...receipt("first"),user_message_uuid:"stale"}],detail:"artifact-rejection-unbound"},
+		{frames:[{...tool("first",valid),...owned},receipt("first")],detail:"artifact-rejection-unbound"},
+		{frames:[{...tool("first",{...invalid,other:true}),...owned},receipt("first")],detail:"artifact-rejection-unbound"},
+		{frames:[{...tool("first",{}),...owned},receipt("first")],detail:"artifact-rejection-unbound"},
+		{frames:[{...tool("first",{report:{outcome:"files",files:[]}}),...owned}],detail:"artifact-scope"},
+		{frames:[first,receipt("first"),tool("second",{report:{outcome:"no_change"}})],detail:"artifact-scope"},
+		{frames:[first,receipt("first"),corrected,result],detail:"artifact-identity"},
+		{frames:[first,receipt("first"),corrected,receipt("second",false),{...result,structured_output:invalid}],detail:"artifact-identity"},
+		{frames:[first,receipt("first"),tool("second",invalid),receipt("second"),tool("third",invalid),receipt("third")],
+			detail:"artifact-correction-exhausted"},
+	];
+	for (const {frames,detail} of cases) {
+		const failed = new StructuredTurn(origin,new Set(),() => {});
+		assert.throws(() => frames.forEach(frame => failed.receive(frame)),{category:"protocol",detail});
+		assert.equal(failed.report,undefined);
+	}
+	for (const guard of [undefined,() => { throw Error("Original read is in progress"); }]) {
+		const blocked = new StructuredTurn(origin,new Set(),guard);
+		blocked.receive(first);
+		assert.throws(() => blocked.receive(receipt("first")),{detail:"artifact-correction-pending-work"});
+	}
+	for (const [category,stop] of [["refusal",{stop_reason:"refusal"}],["authentication",{api_error_status:403}]] as const) {
+		const failed = new StructuredTurn(origin,new Set(),() => {});
+		failed.receive(first);
+		assert.throws(() => failed.receive({...receipt("first"),...stop}),{category});
+		assert.throws(() => failed.receive(result),{category});
+	}
+	const legacy = new StructuredTurn({...origin,reportCorrection:undefined},new Set(),() => {});
+	legacy.receive(first);
+	legacy.receive(receipt("first"));
+	assert.throws(() => legacy.receive(corrected),{detail:"artifact-tool"});
+});

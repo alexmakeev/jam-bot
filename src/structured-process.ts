@@ -63,6 +63,9 @@ export function structuredCliArguments(options: StructuredProcessOptions) {
 		];
 }
 
+type OutputCorrection = { assertIdle: () => void } &
+  ({ paths: readonly string[]; report?: never } | { report: true; paths?: never });
+
 interface Pending {
 	turn: StructuredTurn;
 	output?: string;
@@ -120,14 +123,14 @@ export class StructuredProcess {
 		child.stderr.resume();
 	}
 
-	run(input: string, prompt: string, signal: AbortSignal, useTool?: Pending["useTool"], evidence?:Pending["evidence"], originalTurn?: true, report?: Pending["report"], fileCorrection?: { paths: readonly string[]; assertIdle: () => void }): Promise<string> {
+	run(input: string, prompt: string, signal: AbortSignal, useTool?: Pending["useTool"], evidence?:Pending["evidence"], originalTurn?: true, report?: Pending["report"], correction?: OutputCorrection): Promise<string> {
 		signal.throwIfAborted();
 		if (this.pending || this.failed || this.stopRequested || this.stdoutClosed)
 			throw this.failed ?? new StructuredTurnError("protocol");
 		if (this.options.exclusiveInput && (this.options.exclusiveInput !== input || !originalTurn || !this.options.closeNonce))
 			throw new StructuredTurnError("protocol","exclusive-input");
-		if (fileCorrection && (!this.options.exclusiveInput || this.options.output !== stageReportProtocol ||
-			!this.options.helper || !fileCorrection.paths.length))
+		if (correction && (!this.options.exclusiveInput || this.options.output !== stageReportProtocol ||
+			(!correction.report && (!this.options.helper || !correction.paths.length))))
 			throw new StructuredTurnError("protocol","unbound-file-correction");
 		if (!prompt.trim() || Buffer.byteLength(prompt) > 160000) throw new StructuredTurnError("protocol");
 		return new Promise((resolve, reject) => {
@@ -140,10 +143,10 @@ export class StructuredProcess {
 			};
 			this.pending = {
 				turn: new StructuredTurn({ session: this.options.session, input, model: this.options.model, output:this.options.output, originalTurn,
-					exclusiveInput:this.options.exclusiveInput ? true : undefined, fileCorrectionPaths:fileCorrection?.paths }, this.responseIds,
-					fileCorrection && (() => {
+					exclusiveInput:this.options.exclusiveInput ? true : undefined, fileCorrectionPaths:correction?.paths, reportCorrection:correction?.report }, this.responseIds,
+					correction && (() => {
 						this.pending?.helper?.seal();
-						fileCorrection.assertIdle();
+						correction.assertIdle();
 					})),
 				finish, useTool, evidence, report,
         ...(this.options.helper?{
