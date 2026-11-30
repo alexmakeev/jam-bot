@@ -51,7 +51,7 @@ import {
 	dispatchApprovedWorker,
 	WORKER_ACCEPTANCE_BODY,
 } from "./approved-worker.js";
-import { deliverConnectionNotice } from "./connection-notice.js";
+import { deliverConnectionNotice, recoverHistoricalConnectionNotice } from "./connection-notice.js";
 import { configuredTopics, openTopics, topicKey, type TopicRuntime } from "./topics.js";
 import { IntegrationQueue, type ReadyBranch } from "./integration-queue.js";
 import { BranchValidation } from "./branch-validation.js";
@@ -773,7 +773,8 @@ async function main() {
 		if (!route || routes.size !== 1 || !testAdmissionOwns(testAdmission, route.topic))
 			throw Error("The existing selected CI installation differs from the structured Test profile");
 		verifyStructuredTestJournal(testAdmission, route.journal.db);
-		route.structuredTest = testAdmission;
+			route.structuredTest = testAdmission;
+		if (scope.history.notice) await recoverHistoricalConnectionNotice(route, scope.history.notice);
 	}
 	if (shared && [...routes.values()].some(({ topic }) =>
 		shared.byId.get(topic.repoId)?.name !== topic.repository || shared.connection.installation !== topic.installation))

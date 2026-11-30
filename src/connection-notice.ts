@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
 	GitHubRequestError,
+	appReader,
 	issueClient,
 	publisherAccount,
 } from "./github-app.js";
@@ -9,6 +10,47 @@ import type { TopicRuntime } from "./topics.js";
 const title = "JAM-Bot is connected";
 const login = /^[A-Za-z0-9-]+$/;
 type Api = Awaited<ReturnType<typeof issueClient>>;
+
+type HistoricalNotice = { issue: number; id: number; authorId: number };
+
+function noticeTable(route: TopicRuntime) {
+	const { journal: { db } } = route;
+	db.exec(
+		`CREATE TABLE IF NOT EXISTS connection_notice(repo INTEGER PRIMARY KEY, status TEXT NOT NULL, issue INTEGER, url TEXT)`,
+	);
+	return db;
+}
+
+export async function recoverHistoricalConnectionNotice(
+	route: TopicRuntime,
+	prior: HistoricalNotice,
+	reader = appReader,
+) {
+	const { topic } = route;
+	const db = noticeTable(route);
+	const url = "https://github.com/" + topic.repository + "/issues/" + prior.issue;
+	const saved = db.prepare("SELECT status,issue,url FROM connection_notice WHERE repo=?").get(topic.repoId);
+	if (saved && (saved.status !== "sent" || saved.issue !== prior.issue || saved.url !== url))
+		throw Error("Historical connection notice conflicts with an existing receipt");
+	const read = await reader(topic.repository, String(topic.installation));
+	const path = "repos/" + topic.repository;
+	const repo = await read(path);
+	if (repo.id !== topic.repoId || repo.full_name !== topic.repository || !repo.has_issues)
+		throw Error("Historical connection notice repository differs");
+	const issue = await read(path + "/issues/" + prior.issue);
+	const marker = "<!-- jam-bot:connection:v1:" + topic.repoId + " -->";
+	if (
+		issue.id !== prior.id || issue.number !== prior.issue || issue.pull_request ||
+		issue.user?.type !== "Bot" || issue.user.id !== prior.authorId ||
+		(issue.state !== "open" && issue.state !== "closed") ||
+		typeof issue.body !== "string" || !issue.body.includes(marker) || issue.html_url !== url
+	)
+		throw Error("Historical connection notice is unverified");
+	if (!saved && !db.prepare(
+		"INSERT OR IGNORE INTO connection_notice VALUES(?,'sent',?,?)",
+	).run(topic.repoId, prior.issue, url).changes)
+		throw Error("Historical connection notice receipt changed during verification");
+}
 
 async function recipient(
 	api: Api,
@@ -38,13 +80,8 @@ export async function connectionNotice(
 	apiFactory = issueClient,
 	publisher = publisherAccount,
 ): Promise<boolean> {
-	const {
-		topic,
-		journal: { db },
-	} = route;
-	db.exec(
-		`CREATE TABLE IF NOT EXISTS connection_notice(repo INTEGER PRIMARY KEY, status TEXT NOT NULL, issue INTEGER, url TEXT)`,
-	);
+	const { topic } = route;
+	const db = noticeTable(route);
 	const saved = db
 		.prepare("SELECT status FROM connection_notice WHERE repo=?")
 		.get(topic.repoId);
