@@ -6,6 +6,7 @@ import { z } from "zod";
 import { profileKinds } from "./profile-card.js";
 import { openTopic, topicKey, type TopicRuntime } from "./topics.js";
 import { ManagementError } from "./management-contract.js";
+import type { ProjectMigration } from "./project-migration.js";
 import { inspectProject } from "./github-app.js";
 
 export const workClass = z.enum(profileKinds);
@@ -84,10 +85,11 @@ interface Binding {
 	installation: number;
 	accountId?: number;
 }
-async function attach(
+export async function attachManagedProject(
 	state: string,
 	routes: Map<string, TopicRuntime>,
 	binding: Binding,
+	allowed = () => true,
 ) {
 	const key = topicKey(binding.installation, binding.repoId);
 	for (const [existingKey, route] of routes) {
@@ -112,12 +114,17 @@ async function attach(
 	const directory = saved
 		? String(saved.directory)
 		: join(state, "projects", repositoryName.parse(binding.repository));
+	if (!allowed()) throw migrationHeld();
 	const route = await openTopic(directory, {
 		repoId: binding.repoId,
 		repository: binding.repository,
 		installation: binding.installation,
 		cwd: join(directory, "leo"),
 	});
+	if (!allowed()) {
+		route.journal.db.close();
+		throw migrationHeld();
+	}
 	routes.set(key, route);
 	return { route, added: true };
 }
@@ -135,7 +142,7 @@ export function pausedRepositories(state: string): Set<number> {
 	);
 }
 
-export function managedTopicBinding(state: string, repository: string) {
+export function managedTopicBinding(state: string, repository: string, includePaused = false) {
 	const path = join(state, "management.sqlite");
 	if (!existsSync(path)) return;
 	const db = new DatabaseSync(path, { readOnly: true });
@@ -143,8 +150,8 @@ export function managedTopicBinding(state: string, repository: string) {
 		const row = db
 			.prepare(`SELECT p.repoId,p.repository,p.installation,l.directory,d.kind,d.environment
 			FROM projects p LEFT JOIN project_locations l USING(repoId) LEFT JOIN defaults d USING(repoId)
-			WHERE p.repository=? AND COALESCE(l.paused,0)=0`)
-			.get(repositoryName.parse(repository));
+			WHERE p.repository=? AND (? OR COALESCE(l.paused,0)=0)`)
+			.get(repositoryName.parse(repository),Number(includePaused));
 		if (!row || row.repository !== repository) return;
 		const directory =
 			typeof row.directory === "string"
@@ -197,7 +204,7 @@ export async function restoreManagedTopics(
 		defaults: db.prepare("SELECT repoId,kind,environment FROM defaults").all(),
 	}));
 	for (const row of projects.filter((row) => !retired.has(Number(row.repoId))))
-		await attach(state, routes, {
+		await attachManagedProject(state, routes, {
 			repoId: Number(row.repoId),
 			repository: String(row.repository),
 			installation: Number(row.installation),
@@ -214,6 +221,10 @@ export async function restoreManagedTopics(
 	}
 }
 
+export function migrationHeld() {
+	return new ManagementError(409,"project_migration_held","This repository is held for migration.");
+}
+
 type Inspector = (repo: string, installation: number) => Promise<Binding>;
 export function projectConnector(
 	state: string,
@@ -223,6 +234,7 @@ export function projectConnector(
 	onRemoved: (route: TopicRuntime) => Promise<void> = async () => {},
 	gate: (repository: string, paused: boolean) => Promise<void> = async () => {},
 	retired: ReadonlySet<number> = new Set(),
+	migration?: ProjectMigration,
 ) {
 	let update = Promise.resolve();
 	const serial = <T>(operation: () => Promise<T>) => {
@@ -242,6 +254,7 @@ export function projectConnector(
 			const requested = sourceUri
 				.parse(uri)
 				.slice("https://github.com/".length);
+			if (migration?.blockedRepository(requested)) throw migrationHeld();
 			let binding: Binding;
 			try {
 				binding = await inspect(requested, installation);
@@ -275,7 +288,9 @@ export function projectConnector(
 					"repository_changed",
 					"GitHub returned a different repository identity.",
 				);
-			{
+			const release = migration?.begin(binding.repoId);
+			if (migration && !release) throw migrationHeld();
+			try {
 				// Store the desired binding before activating it. Restart replays this operation.
 				catalog(state, (db) => {
 					const old = db
@@ -318,7 +333,11 @@ export function projectConnector(
 					).run(binding.repoId, binding.repository, binding.installation);
 				});
 				await gate(binding.repository, false);
-				const { route, added } = await attach(state, routes, binding);
+				if (migration?.blocked(binding.repoId)) {
+					await gate(binding.repository,true);
+					throw migrationHeld();
+				}
+				const { route, added } = await attachManagedProject(state,routes,binding,()=>!migration?.blocked(binding.repoId));
 				catalog(state, (db) => {
 					db.prepare(
 						"INSERT INTO project_locations(repoId,repository,installation,directory) VALUES(?,?,?,?) ON CONFLICT(repoId) DO UPDATE SET paused=0",
@@ -336,6 +355,8 @@ export function projectConnector(
 				});
 				if (added) onAdded(route);
 				return route;
+			} finally {
+				release?.();
 			}
 		});
 	const revoke = (
@@ -346,19 +367,23 @@ export function projectConnector(
 		serial(async () => {
 			const key = topicKey(installation, repoId),
 				route = routes.get(key);
-			if (!route || !(await absent())) return false;
-			await gate(route.topic.repository, true);
-			catalog(state, (db) =>
-				db
-					.prepare(
-						"INSERT INTO project_locations VALUES(?,?,?,?,1) ON CONFLICT(repoId) DO UPDATE SET paused=1",
-					)
-					.run(repoId, route.topic.repository, installation, route.state),
-			);
-			routes.delete(key);
-			await onRemoved(route);
-			route.journal.db.close();
-			return true;
+			if (migration?.blocked(repoId) || !route || !(await absent()) || migration?.blocked(repoId)) return false;
+			const release=migration?.begin(repoId);
+			if (migration && !release) return false;
+			try {
+				await gate(route.topic.repository, true);
+				catalog(state, (db) =>
+					db
+						.prepare(
+							"INSERT INTO project_locations VALUES(?,?,?,?,1) ON CONFLICT(repoId) DO UPDATE SET paused=1",
+						)
+						.run(repoId, route.topic.repository, installation, route.state),
+				);
+				routes.delete(key);
+				await onRemoved(route);
+				route.journal.db.close();
+				return true;
+			} finally { release?.(); }
 		});
 	return Object.assign(connect, { revoke });
 }

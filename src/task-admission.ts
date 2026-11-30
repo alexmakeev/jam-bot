@@ -14,6 +14,7 @@ export class TaskAdmission {
 	constructor(private readonly protect = validateTaskApproval) {}
 
 	admit(route: TopicRuntime, event: Intake): Promise<number> {
+		if (route.admissionAllowed?.() === false) return Promise.resolve(503);
 		if (Boolean(route.topic.continuous) !== Boolean(event.continuous))
 			return Promise.resolve(409);
 		const pilot = ownPilotIssue(route);
@@ -48,6 +49,7 @@ export class TaskAdmission {
 				{ ...approvalFromEvent(event), ...(route.devLeo ? { issueId: route.devLeo.issueId } : {}) },
 				true,
 			);
+			if (route.admissionAllowed?.() === false) return 503;
 			const settled = route.journal.finishAdmission(event.delivery);
 			return event.continuous && !settled ? 409 : 202;
 		} catch (err) {

@@ -153,6 +153,15 @@ const prApi=scopedTransport?.api ?? (async(path,method='GET',body)=>{
   return JSON.parse(output);
 });
 
+async function migrationBlocked(repo){
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split('/').some(part=>part==='.' || part==='..'))
+    throw Error('Invalid publisher repository');
+  try { await lstat(join(root,'migration-holds',repo.toLowerCase())); return true; }
+  catch(error){if(error.code==='ENOENT')return false;throw error;}
+}
+async function requireUnheld(repo){
+  if(await migrationBlocked(repo)) throw Error('Repository is held for migration');
+}
 async function revoked(repo){
   try{await lstat(join(root,'revoked',repo.toLowerCase()));return true;}catch(error){if(error.code==='ENOENT')return false;throw error;}
 }
@@ -220,6 +229,7 @@ async function execute(dir) {
   if (!allowsCohortRequest(cohort, req)) throw Error('Request is outside the scoped publisher cohort');
   if (!testRequestAllowed(req)) throw Error('Request is outside the Test work card');
   if (!/^[\w.-]+\/[\w.-]+$/.test(req.repo)) throw Error('Repository outside publisher scope');
+  await requireUnheld(req.repo);
   if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
   if(req.action==='project-profile'){
     if (!Object.hasOwn(projects,req.repo) && config.profileReaders?.[req.repo] !== req.repoId) throw Error('Repository outside profile reader scope');
@@ -299,7 +309,7 @@ async function execute(dir) {
       return reconcileContinuousPublication(req);
     const files=await authorizedFiles(req);
     if(req.action==='publish' && targetHead===req.sha) {
-      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi,targetBranch});
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi,targetBranch,beforeWrite:()=>requireUnheld(req.repo)});
       await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi,{targetBranch});
       return {sha:targetHead,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
     }
@@ -320,6 +330,7 @@ async function execute(dir) {
         throw Error('Publication differs from the reviewed Vsemu artifact');
       const verifyWrite = async () => {
         await authorizedFiles(req);
+        await requireUnheld(req.repo);
         if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
       };
       await verifyWrite();
@@ -329,8 +340,9 @@ async function execute(dir) {
       }
       if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
       const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,
-        git:args=>git(temp,args),api:prApi,targetBranch,beforeWrite:continuous?verifyWrite:undefined});
+        git:args=>git(temp,args),api:prApi,targetBranch,beforeWrite:continuous?verifyWrite:()=>requireUnheld(req.repo)});
       if (continuous) await verifyWrite();
+      else await requireUnheld(req.repo);
       await git(temp,['push','--force-with-lease='+targetRef+':'+req.expected,'origin',req.sha+':'+targetRef]);
       await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi,{targetBranch});
       if(!(await git(temp,['ls-remote','origin',targetRef])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
@@ -428,8 +440,8 @@ do {
       consultations.add(active);
     }else await reply(dir);
   }
-  if(!scopedTransport&&!retiredRequest({repo:calculatorRepo})&&!await revoked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
-  if(!scopedTransport&&!retiredRequest({repo:sandboxRepo})&&!await revoked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
+  if(!scopedTransport&&!retiredRequest({repo:calculatorRepo})&&!await revoked(calculatorRepo)&&!await migrationBlocked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
+  if(!scopedTransport&&!retiredRequest({repo:sandboxRepo})&&!await revoked(sandboxRepo)&&!await migrationBlocked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
   if(consultations.size)await Promise.race([...consultations,delay(1000)]);
 }while(consultations.size);
 } finally {

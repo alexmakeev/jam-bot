@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { z } from "zod";
+import { readMigrationRecord } from "./project-migration.js";
 
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
@@ -104,15 +105,24 @@ export function readSharedOwnership(options: OwnerOptions, scope: RepositoryScop
 		const location = db.prepare("SELECT repository,installation,paused FROM project_locations WHERE repoId=?").get(scope.repo);
 		const bindings = [...staticRows, project, location].filter(row => row !== undefined);
 		const binding = bindings[0];
-		if (options.retired?.has(scope.repo) || !binding) return { status: "unowned" };
 		const expected = options.placements?.get(scope.repo);
+		const migration = readMigrationRecord(db,scope.repo);
+		const generation = expected?.generation ?? options.generation;
+		if (migration) {
+			if (migration.serverId!==options.server || migration.installation!==scope.installation ||
+				(expected && migration.repository!==expected.name) || (binding && migration.repository!==binding.repository))
+				return {status:"indeterminate"};
+			if (migration.phase==="retired")
+				return migration.drainDigest && migration.snapshotDigest ? {status:"unowned"} : {status:"indeterminate"};
+			if (migration.generation!==generation) return {status:"indeterminate"};
+			if (migration.phase!=="active") return {status:"owned",generation,ready:false};
+		}
+		if (options.retired?.has(scope.repo)) return {status:"unowned"};
+		if (!binding) return expected || migration ? {status:"indeterminate"} : {status:"unowned"};
 		if (options.placements && (!expected || expected.name !== binding.repository)) return { status: "indeterminate" };
 		if (bindings.some(row => row.installation !== scope.installation || row.repository !== binding.repository))
 			return { status: "indeterminate" };
-		return {
-			status: "owned", generation: expected?.generation ?? options.generation,
-			ready: location?.paused !== 1 && options.ready(scope.repo),
-		};
+		return { status: "owned", generation, ready: location?.paused !== 1 && options.ready(scope.repo) };
 	} catch {
 		return { status: "indeterminate" };
 	} finally {

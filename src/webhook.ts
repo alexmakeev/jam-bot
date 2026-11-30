@@ -21,6 +21,7 @@ import { receiveSharedWebhook } from "./shared-app-http.js";
 import type { RoutedDeliveryLedger } from "./routed-delivery-ledger.js";
 import { topicKey, type TopicRuntime } from "./topics.js";
 import type { ManagementHandler } from "./management-transport.js";
+import type { ProjectMigration } from "./project-migration.js";
 import { TaskAdmission } from "./task-admission.js";
 import { hasTaskWriteAccess, taskClass } from "./task-approval.js";
 import { usesDependencies } from "./github-dependencies.js";
@@ -38,6 +39,7 @@ async function receive(
 	canApprove: typeof hasTaskWriteAccess,
 	admission: TaskAdmission,
 	grants?: InstallationGrants,
+	migration?: ProjectMigration,
 ) {
 	const end = (status: number, data?: string) => {
 		res.writeHead(status);
@@ -66,7 +68,7 @@ async function receive(
 	const expected = createHmac("sha256", secret).update(bytes).digest();
 	if (!timingSafeEqual(expected, Buffer.from(sig.slice(7), "hex")))
 		return end(403);
-	const result = await receiveVerified(bytes, req.headers, routes, canApprove, admission, grants);
+	const result = await receiveVerified(bytes, req.headers, routes, canApprove, admission, grants, undefined, migration);
 	return end(result.status);
 }
 
@@ -79,6 +81,7 @@ async function receiveVerified(
 	admission: TaskAdmission,
 	grants?: InstallationGrants,
 	forward?: Delivery,
+	migration?: ProjectMigration,
 ): Promise<EventResult> {
 	const routed = Boolean(forward);
 	const end = (status: number, effect = false): EventResult => ({
@@ -152,6 +155,9 @@ async function receiveVerified(
 	const installation = data.installation?.id;
 	if (!Number.isSafeInteger(repoId) || !Number.isSafeInteger(installation))
 		return end(403);
+	const finished = migration?.begin(repoId);
+	if (migration && !finished) return end(503);
+	try {
 	const route = routes.get(topicKey(installation, repoId));
 	if (!route || data.repository.full_name !== route.topic.repository)
 		return end(403);
@@ -300,7 +306,7 @@ async function receiveVerified(
 		(author.id !== actor.id && !(await canApprove(route.topic, author)))
 	)
 		return end(204);
-	if (routes.get(topicKey(installation, repoId)) !== route) return end(503);
+	if (migration?.blocked(repoId) || routes.get(topicKey(installation, repoId)) !== route) return end(503);
 	const event = {
 		delivery: route.devLeo || continuous ? delivery.toLowerCase() : delivery,
 		issue: issue.number,
@@ -339,6 +345,7 @@ async function receiveVerified(
     return end(status);
   }
   return end(await admission.admit(route, event));
+	} finally { finished?.(); }
 }
 type IssuePin = { number: number; issueId: number };
 
@@ -394,9 +401,11 @@ export function routedIntake(
 	pilot?: IssuePin,
 	cohort?: IssuePin[],
 	requireContinuous = false,
+	migration?: ProjectMigration,
 ) {
 	const pins = cohort ?? (pilot ? [pilot] : undefined);
 	return (event: Delivery) => ledger.deliver(event, async () => {
+		if (migration?.blocked(event.scope.repo)) return "unavailable";
 		const route = routes.get(topicKey(event.scope.installation, event.scope.repo));
 		if (!route) return "stale";
 		if (requireContinuous && !route.topic.continuous) return "unavailable";
@@ -407,7 +416,7 @@ export function routedIntake(
 		}
 		const result = await receiveVerified(body, {
 			"x-github-event": event.event, "x-github-delivery": event.delivery,
-		}, routes, canApprove, admission, undefined, event);
+		}, routes, canApprove, admission, undefined, event, migration);
 		return result.disposition;
 	});
 }
@@ -448,6 +457,7 @@ export function webhook(
 	management?: ManagementHandler,
 	grants?: InstallationGrants,
 	routed?: RoutedReceiver,
+	migration?: ProjectMigration,
 ) {
 	return createServer(
 		{ requestTimeout: 30_000, headersTimeout: 15_000, maxHeaderSize: 16384 },
@@ -459,7 +469,7 @@ export function webhook(
 					? management(req, res)
 					: routed && req.method === "POST" && ["/github", "/jam/ownership"].includes(req.url ?? "")
 						? receivePrivate(req, res, routed)
-						: receive(req, res, routes, secret, canApprove, admission, grants);
+						: receive(req, res, routes, secret, canApprove, admission, grants, migration);
 			handled.catch(() => {
 				if (!res.headersSent) res.writeHead(503);
 				res.end();

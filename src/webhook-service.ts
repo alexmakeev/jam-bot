@@ -53,7 +53,7 @@ import {
 	WORKER_ACCEPTANCE_BODY,
 } from "./approved-worker.js";
 import { deliverConnectionNotice, recoverHistoricalConnectionNotice } from "./connection-notice.js";
-import { configuredTopics, openTopics, topicKey, type TopicRuntime } from "./topics.js";
+import { configuredTopics, openTopic, openTopics, topicKey, type TopicRuntime } from "./topics.js";
 import { IntegrationQueue, type ReadyBranch } from "./integration-queue.js";
 import { BranchValidation } from "./branch-validation.js";
 import {
@@ -66,6 +66,7 @@ import {
 } from "./developer-profile.js";
 import { ConsultationDeferred } from "./external-advice.js";
 import { configuredManagement } from "./management-transport.js";
+import { holdPublisher, migrationMarker, ProjectMigration, projectMigrationOperations, verifyPublisherDrain, type MigrationIdentity } from "./project-migration.js";
 import { InstallationGrants } from "./installation-grants.js";
 import {
 	pausedRepositories,
@@ -768,8 +769,19 @@ async function main() {
 		...process.env, JAM_REPOSITORY: ciScope.repository.full_name,
 		JAM_REPOSITORY_ID: String(ciScope.repository.id), JAM_INSTALLATION_ID: String(ciScope.installationId),
 	} : process.env;
-	const routes = await openTopics(state, pausedRepositories(state), topicEnvironment);
-	await restoreManagedTopics(state, routes, retired);
+	const migration = new ProjectMigration(state);
+	const profileExchange = process.env.JAM_PROFILE_EXCHANGE ?? "/var/lib/jam-profile-exchange";
+	const held = new Set(migration.blockedIds());
+	for (const repoId of held) {
+		const {phase:_phase,drainDigest:_drain,snapshotDigest:_snapshot,...identity}=migration.get(repoId)!;
+		holdPublisher(profileExchange,identity);
+	}
+	const routes = await openTopics(state, new Set([...pausedRepositories(state),...held]), topicEnvironment);
+	await restoreManagedTopics(state, routes, new Set([...retired,...held]));
+	const observeAdmission = (route: TopicRuntime) => {
+		route.admissionAllowed=()=>!migration.blocked(route.topic.repoId);
+	};
+	for (const route of routes.values()) observeAdmission(route);
 	if (testAdmission) {
 		const { scope } = testAdmission;
 		const topicKeyValue = topicKey(scope.installationId, scope.repository.id);
@@ -802,7 +814,8 @@ async function main() {
 		route.topic.continuous = scope;
 	};
 	if (shared?.continuous) {
-		if (routes.size !== 1) throw Error("Continuous Task receiver requires one restored repository");
+		if (routes.size !== 1 && !(routes.size===0 && [...shared.byId.keys()].every(repoId=>held.has(repoId))))
+			throw Error("Continuous Task receiver requires one restored repository");
 		for (const route of routes.values()) bindContinuous(route);
 	} else if ([...routes.values()].some(route => route.journal.hasContinuousEnrollment())) {
 		throw Error("The restored journal requires its explicit continuous Task enrollment");
@@ -815,9 +828,9 @@ async function main() {
 			state, server: shared.server, connection: shared.connection, rosterVersion: shared.rosterVersion,
 			generation: 1, staticBindings: configuredTopics(state).map(binding => binding.topic),
 			placements: shared.byId, retired, secret: shared.forwardingKey,
-			ready: repo => routes.has(topicKey(shared.connection.installation, repo)),
+			ready: repo => !migration.blocked(repo) && routes.has(topicKey(shared.connection.installation, repo)),
 			verifyGrant: async scope => Boolean(await shared.mint(scope.installation, scope.repo, "read")),
-		}, routedIntake(routes, routedLedger, undefined, admissions, shared.pilot, shared.cohort, Boolean(shared.continuous))),
+		}, routedIntake(routes, routedLedger, undefined, admissions, shared.pilot, shared.cohort, Boolean(shared.continuous), migration)),
 	} : undefined;
 
 	const stop = new AbortController();
@@ -844,8 +857,9 @@ async function main() {
 		{ abort: AbortController; done: Promise<void> }
 	>();
 	const start = (route: TopicRuntime) => {
-		if (!serving || stop.signal.aborted || started.has(route.topic.repoId))
+		if (!serving || stop.signal.aborted || started.has(route.topic.repoId) || migration.blocked(route.topic.repoId))
 			return;
+		observeAdmission(route);
 		const abort = new AbortController(),
 			signal = AbortSignal.any([abort.signal, stop.signal]);
 		const task = withoutEnvironmentAuthority(async () => {
@@ -867,8 +881,10 @@ async function main() {
 			const tasks: Promise<void>[] = [];
 			try {
 				signal.throwIfAborted();
+				if (migration.blocked(route.topic.repoId)) return;
 				await admissions.recover([route]);
 				signal.throwIfAborted();
+				if (migration.blocked(route.topic.repoId)) return;
 				tasks.push(
 					consume(route, signal, nativeTransport, devStage, undefined, structuredStage),
 					publishTimeline(route.state, route.topic, signal),
@@ -899,6 +915,21 @@ async function main() {
 	};
 	let control: Awaited<ReturnType<typeof createManagement>> | undefined;
 	const requests = new Set<Promise<Record<string, unknown>>>();
+	const stopProject = async (repoId:number) => {
+		const worker=started.get(repoId);
+		if (!worker) return;
+		worker.abort.abort();
+		await worker.done;
+		started.delete(repoId);
+	};
+	const gatePublisher = async (repository:string, paused:boolean) => {
+		const [owner, name] = repository.toLowerCase().split("/");
+		const dir = join(profileExchange,"revoked",owner!);
+		if (paused) {
+			await mkdir(dir,{recursive:true});
+			await writeFile(join(dir,name!),"revoked\n");
+		} else await rm(join(dir,name!),{force:true});
+	};
 	const connect = projectConnector(
 		state,
 		routes,
@@ -910,41 +941,86 @@ async function main() {
 			await inspectSelectedCiInstallation(scope);
 			return inspectProject(repository, installation);
 		} : undefined,
-		async (route) => {
-			const worker = started.get(route.topic.repoId);
-			if (worker) {
-				worker.abort.abort();
-				await worker.done;
-				started.delete(route.topic.repoId);
-			}
-		},
-		async (repository, paused) => {
-			const [owner, name] = repository.toLowerCase().split("/");
-			const dir = join(
-				process.env.JAM_PROFILE_EXCHANGE ?? "/var/lib/jam-profile-exchange",
-				"revoked",
-				owner!,
-			);
-			if (paused) {
-				await mkdir(dir, { recursive: true });
-				await writeFile(join(dir, name!), "revoked\n");
-			} else await rm(join(dir, name!), { force: true });
-		},
+		async route => stopProject(route.topic.repoId),
+		gatePublisher,
 		retired,
+		migration,
 	);
 	const readiness = new Set<number>();
 	let readyWake: Promise<void> | undefined;
 	let resendReady = false;
+	const placement = (input:MigrationIdentity) => {
+		const current = routes.get(topicKey(input.installation,input.repoId));
+		if (current && current.topic.repository!==input.repository) return;
+		return current ?? configuredTopics(state,topicEnvironment).find(binding=>
+			binding.topic.repoId===input.repoId && binding.topic.installation===input.installation && binding.topic.repository===input.repository) ??
+			managedTopicBinding(state,input.repository,true);
+	};
+	const migrationOps=projectMigrationOperations({
+		migration,
+		verifyTarget(input) {
+			const selected=placement(input);
+			const configured=shared?.byId.get(input.repoId);
+			if (input.serverId!==serverIdentity(state) || selected?.topic.repoId!==input.repoId ||
+				selected.topic.installation!==input.installation || selected.topic.repository!==input.repository ||
+				(shared && (configured?.name!==input.repository || shared.connection.installation!==input.installation)) ||
+				input.generation!==(configured?.generation ?? 1))
+				throw Error("Migration target differs from the installed project and generation");
+		},
+		markHeld: input => holdPublisher(profileExchange,input),
+		async detach(input) {
+			holdPublisher(profileExchange,input);
+			await gatePublisher(input.repository,true);
+			const key=topicKey(input.installation,input.repoId);
+			const route=routes.get(key);
+			readiness.delete(input.repoId);
+			routes.delete(key);
+			await stopProject(input.repoId);
+			await migration.wait(input.repoId);
+			if (route) route.journal.db.close();
+		},
+		async verifyLocalDrain(input) {
+			if (routes.has(topicKey(input.installation,input.repoId)) || started.has(input.repoId))
+				throw Error("Target receiver has not settled");
+			await verifyPublisherDrain(profileExchange,input.repository);
+		},
+		async reattach(input) {
+			const key=topicKey(input.installation,input.repoId);
+			if (routes.has(key)) return;
+			const binding=placement(input);
+			if (!binding) throw Error("Missing migration project placement");
+			const route=await openTopic(binding.state,binding.topic);
+			try {
+				bindContinuous(route);
+				observeAdmission(route);
+				routes.set(key,route);
+			} catch (error) {
+				route.journal.db.close();
+				throw error;
+			}
+		},
+		async activate(input) {
+			await gatePublisher(input.repository,false);
+			await rm(migrationMarker(profileExchange,input.repository),{force:true});
+			const route=routes.get(topicKey(input.installation,input.repoId));
+			if (!route) throw Error("Missing restored project route");
+			start(route);
+		},
+		evidenceDirectory:process.env.JAM_MIGRATION_EVIDENCE_DIR,
+	});
 	const announceSharedReady = () => {
 		if (!serving || stop.signal.aborted || !shared?.announceReady) return;
 		const announce = shared.announceReady;
 		readyWake ??= (async () => {
 			for (const { topic } of routes.values()) {
 				if (stop.signal.aborted || readiness.has(topic.repoId)) continue;
+				const finish=migration.begin(topic.repoId);
+				if (!finish) continue;
 				try {
 					await announce(topic.repoId, stop.signal);
-					if (routes.has(topicKey(topic.installation, topic.repoId))) readiness.add(topic.repoId);
+					if (!migration.blocked(topic.repoId) && routes.has(topicKey(topic.installation, topic.repoId))) readiness.add(topic.repoId);
 				} catch { console.error("Shared receiver readiness could not be acknowledged", topic.repoId); }
+				finally { finish(); }
 			}
 		})().finally(() => {
 			readyWake = undefined;
@@ -977,7 +1053,7 @@ async function main() {
 	if (shared) await fenceSharedGrants();
 	const grants = shared ? undefined : new InstallationGrants(state, routes, connect, undefined, undefined, retired);
 	const management = await configuredManagement(async () => {
-		const api = await createManagement(state, routes, start, connect);
+		const api = await createManagement(state, routes, start, connect,{state:migration,operations:migrationOps});
 		control = api;
 		return {
 			operations: api.operations,
@@ -1000,6 +1076,7 @@ async function main() {
 		management,
 		grants,
 		routed,
+		migration,
 	);
 	await new Promise<void>((ok, fail) => {
 		server.once("error", fail);
@@ -1046,6 +1123,7 @@ async function main() {
 		await Promise.allSettled(requests);
 		await control?.settle();
 		for (const route of routes.values()) route.journal.db.close();
+		migration.close();
 	}
 	if (failure) throw failure;
 }

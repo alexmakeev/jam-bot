@@ -220,6 +220,11 @@ test("installed continuous App broker uses authoritative file scopes and reconci
 	assert.match((await request({...publish, sha: symlinked.sha}, symlinked.bundle)).error, /unsupported file modes/);
 	await writeFile(controls, JSON.stringify({permission: "read"}));
 	assert.match((await request(publish, good.bundle)).error, /lacks effective write access/);
+	const hold=join(exchange,"migration-holds","owner","project");
+	await mkdir(join(hold,".."),{recursive:true});
+	await writeFile(hold,"browsers and Git writes are fenced");
+	assert.match((await request(publish, good.bundle)).error, /held for migration/);
+	await rm(hold);
 	const calls = async (): Promise<string[][]> => (await readFile(trace, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
 	const writes = (events: string[][]) => events.filter(([transport, operation, method]) =>
 		transport === "git" && operation === "push" || transport === "api" && method === "POST");
