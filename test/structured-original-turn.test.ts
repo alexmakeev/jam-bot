@@ -443,3 +443,61 @@ test("exclusive initial architect report only settles a bound native wrapper cor
 	legacy.receive(receipt("first"));
 	assert.throws(() => legacy.receive(corrected),{detail:"artifact-tool"});
 });
+
+test("manager report correction preserves foreground helper and remote exit evidence", async () => {
+	const synthetic = `
+	const [mode,model]=process.argv.slice(1);
+	const stdin=require("node:readline").createInterface({input:process.stdin});
+	stdin.on("line",line=>{
+		const req=JSON.parse(line), current={user_message_uuid:req.uuid,user_message_uuids:[req.uuid]};
+		const send=(...frames)=>process.stdout.write(frames.map(frame=>JSON.stringify({session_id:req.session_id,...frame})).join("\\n")+"\\n");
+		const use=(name,id,input)=>({type:"assistant",...current,parent_tool_use_id:null,message:{model,
+			content:[{type:"tool_use",name,id,input}]}});
+		const receipt=(id,is_error=false)=>({type:"user",parent_tool_use_id:null,message:{role:"user",
+			content:[{type:"tool_result",tool_use_id:id,is_error,content:"Synthetic receipt"}]}});
+		const output={report:{outcome:"artifact",body:"Assigned work"}};
+		stdin.on("close",()=>{
+			if(mode!=="missing-close")send({type:"system",subtype:"jam_actor_closed",input:req.uuid,
+				nonce:mode==="foreign-close"?"other":"protected-close"});
+		});
+		send({type:"system",subtype:"init",model,tools:["Task","StructuredOutput"]},
+			{type:"command_lifecycle",command_uuid:req.uuid,state:"started"},
+			use("Task","helper",{subagent_type:"jam-card-helper",prompt:"Check the neutral input",description:"Check input",run_in_background:false}),
+			{type:"system",subtype:"task_started",tool_use_id:"helper",task_id:"private-task",spawn_depth:1,
+				is_backgrounded:false,subagent_type:"jam-card-helper"});
+		if(mode!=="undrained")send(
+			{type:"system",subtype:"task_notification",tool_use_id:"helper",task_id:"private-task",status:"completed",
+				usage:{tool_uses:0,total_tokens:100}},receipt("helper"));
+		send(use("StructuredOutput","malformed",{report:"native spelling error"}),receipt("malformed",true),
+			use("StructuredOutput","corrected",output),receipt("corrected"),
+			{type:"result",...current,structured_output:output,subtype:"success",is_error:false,stop_reason:"tool_use",
+				terminal_reason:"completed",num_turns:2,queued_turn_count:0,modelUsage:{[model]:{contextWindow:200000}},permission_denials:[]},
+			{type:"command_lifecycle",command_uuid:req.uuid,state:"completed"});
+	});
+	`;
+	for (const mode of ["completed","undrained","missing-close","foreign-close","pending-read"]) {
+		const input = randomUUID(), session = randomUUID();
+		const child = new StructuredProcess({session,model,effort:"medium",cwd:tmpdir(),env:{},
+			output:"stage-report-v1",exclusiveInput:input,closeNonce:"protected-close",
+			helper:{actor:"manager-1",generation:session},
+			launch:()=>spawn(process.execPath,["-e",synthetic,mode,model],{stdio:["pipe","pipe","pipe"]})});
+		let childUsage: number | undefined;
+		let report: unknown;
+		try {
+			const result = child.run(input,"Pinned original assignment",AbortSignal.timeout(5000),undefined,
+				value => { childUsage=value.children[0]?.usage; },true,value => { report=value; },
+				{report:true,assertIdle:() => {
+					if (mode==="pending-read") throw Error("Original workspace is still busy");
+				}});
+			if (mode==="completed") {
+				assert.equal(await result,"Assigned work");
+				assert.equal(childUsage,100);
+				assert.deepEqual(report,{output:"Assigned work",outcome:{kind:"artifact"}});
+			} else {
+				await assert.rejects(result,{category:"protocol"});
+				assert.equal(childUsage,undefined);
+				assert.equal(report,undefined);
+			}
+		} finally { await child.close(); }
+	}
+});

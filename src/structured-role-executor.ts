@@ -398,8 +398,9 @@ export class StructuredRoleExecutor {
 						scope.typedReports ? value => { report = value; } : undefined,
 						input === a.input && job.filePrompt === nestedFilePrompt && fileEdits
 							? {paths:fileEdits.paths,assertIdle:()=>turn.assertComplete()}
-						: input === a.input && scope.originalTurn && scope.typedReports && job.role === "architect" &&
-							!fileEdits && !job.outputPurpose && !job.adviceDecision
+						: input === a.input && scope.originalTurn && scope.typedReports && scope.files.length > 0 &&
+							(job.role === "architect" || job.role === "assignment") &&
+							!fileEdits && !job.outputPurpose && !job.adviceDecision && !job.nativeVerdict && !job.redRetry
 						? {report:true,assertIdle:()=>turn.assertComplete()} : undefined);
 					if (scope.typedReports) {
 						if (!report || report.output !== output) throw Error("Missing original typed structured report");
