@@ -1,0 +1,239 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { vsemuRecipe, vsemuTestPaths, vsemuTestPath } from "./runtime/vsemu-validation.js";
+
+const run = promisify(execFile);
+const revision = /^[a-f0-9]{40}$/;
+const digest = value => createHash("sha256").update(value).digest("hex");
+const fileLimit = 2000, totalLimit = 28 * 1024 * 1024, itemLimit = 8 * 1024 * 1024;
+const checks = ["lesson-frame","wrong-answer","correct-answer","stage-one","reload-persistence"];
+const types = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+};
+const releasePath = /^assets\/releases\/([0-9]{4}(?:-[0-9]{2}){2}_[0-9]{2}(?:-[0-9]{2}){2}-[a-f0-9]{20})\/(?:[a-zA-Z0-9_+.-]+\/)*[a-zA-Z0-9_+.-]+$/;
+const source = module => fileURLToPath(new URL(module, import.meta.url));
+const unitTests = source("./vsemu-unit-tests.mjs");
+const sourceCheck = source("./vsemu-source-check.mjs");
+const unitReporter = source("./unit-reporter.mjs");
+const buildRunner = source("./vsemu-build-export.mjs");
+const browserRunner = source("./vsemu-candidate-browser.mjs");
+const policy = source("./runtime/vsemu-validation.js");
+const lockDigest = "6e50803d8029ec96d32d6b7f808c3f12d1aed39295f34011a4bffb435c715a16";
+const packageDigest = "e51e0d80f35811b6eb5c2a96cf999d5bbbaae3ed25ff09e87ebf1ae650d457ad";
+const setup = `
+set -eu
+cp -R /code/. /workspace/
+cd /workspace
+test ! -e node_modules && test ! -L node_modules
+ln -s /opt/vsemu/dependencies/node_modules node_modules
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+cmp package-lock.json /opt/vsemu/frontend-package-lock.json
+python3 -I -B -c 'import sys; sys.path.insert(0,"/opt/vsemu/python"); from PIL import features; assert features.check("webp"), "Pillow WebP decoding unavailable"'
+node /gate/vsemu-source-check.mjs
+exec node "$@"
+`;
+
+export function vsemuArtifactFile(path, bytes) {
+  const release = releasePath.exec(path);
+  const contentType = types[extname(path)];
+  if ((!release && path !== "index.html" && path !== "sw.js") || !contentType ||
+      path.length > 240 || path.split("/").some(part => part === "." || part === ".." || part.startsWith(".")) ||
+      !Buffer.isBuffer(bytes) || bytes.length > itemLimit)
+    throw Error("Unsupported Vsemu artifact file");
+  return {path, sha256: digest(bytes), bytes: bytes.length, contentType,
+    cacheControl: release ? "public, max-age=31536000, immutable" : "no-cache"};
+}
+
+function summarizeArtifact(sha, tree, entries) {
+  const files = entries.map(([path, bytes]) => vsemuArtifactFile(path, bytes))
+    .sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+  const paths = new Set(files.map(file => file.path));
+  const releases = new Set(files.flatMap(({path}) => releasePath.exec(path)?.[1] ?? []));
+  const [release] = releases;
+  if (!revision.test(sha) || !revision.test(tree) || files.length > fileLimit || files.length !== paths.size ||
+      files.reduce((bytes, file) => bytes + file.bytes, 0) > totalLimit ||
+      releases.size !== 1 || !["index.html","sw.js","catalog.js","catalog.css"].every(name =>
+        paths.has(name === "index.html" || name === "sw.js" ? name : "assets/releases/"+release+"/"+name)))
+    throw Error("Invalid Vsemu artifact inventory");
+  const manifest = {version: 1, revision: sha, tree, files};
+  return {...manifest, digest: digest(JSON.stringify(manifest))};
+}
+
+export function parseVsemuArtifact(output, sha, tree) {
+  const entries = output.trimEnd().split("\n").map(line => {
+    const record = JSON.parse(line);
+    if (!Array.isArray(record) || record.length !== 2 || !record.every(value => typeof value === "string"))
+      throw Error("Invalid Vsemu artifact frame");
+    const bytes = Buffer.from(record[1], "base64");
+    if (bytes.toString("base64") !== record[1]) throw Error("Noncanonical Vsemu artifact bytes");
+    return [record[0], bytes];
+  });
+  return {manifest: summarizeArtifact(sha, tree, entries), entries};
+}
+
+async function artifactFiles(directory, path = "", entries = [], bounds = {bytes: 0}) {
+  const absolute = join(directory, path);
+  const info = await lstat(absolute);
+  if (info.isDirectory()) {
+    for (const name of await readdir(absolute))
+      await artifactFiles(directory, path ? path + "/" + name : name, entries, bounds);
+  } else {
+    if (!info.isFile() || info.nlink !== 1 || info.size > itemLimit ||
+        entries.length >= fileLimit || (bounds.bytes += info.size) > totalLimit)
+      throw Error("Unsafe cached Vsemu artifact");
+    entries.push([path, await readFile(absolute)]);
+  }
+  return entries;
+}
+
+export async function verifyVsemuArtifact(folder, sha, tree) {
+  const pathname = join(folder, "manifest.json");
+  const info = await lstat(pathname);
+  if (!info.isFile() || info.nlink !== 1 || info.size > 512 * 1024)
+    throw Error("Invalid Vsemu artifact manifest");
+  const stored = JSON.parse(await readFile(pathname, "utf8"));
+  const actual = summarizeArtifact(sha, tree, await artifactFiles(join(folder,"dist")));
+  if (JSON.stringify(actual) !== JSON.stringify(stored)) throw Error("Vsemu artifact differs from its manifest");
+  return actual;
+}
+
+const mount = (host, container) => ["--mount","type=bind,src="+host+",dst="+container+",readonly"];
+
+function isolatedArgs(name) {
+  const uid = process.platform === "linux" ? process.geteuid() || 1000 : 1000;
+  const gid = process.platform === "linux" && process.geteuid() ? process.getegid() : 1000;
+  return ["run","--rm","--pull","never","--name",name,"--label","jam-bot.validation="+name,
+    "--network","none","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges",
+    "--user",uid+":"+gid,"--pids-limit","180","--memory","1024m","--cpus","2",
+    "--tmpfs","/tmp:rw,nosuid,nodev,size=128m","--env","HOME=/tmp","--env","PLAYWRIGHT_BROWSERS_PATH=/ms-playwright",
+    "--tmpfs","/workspace:rw,nosuid,nodev,size=128m,uid="+uid+",gid="+gid+",mode=700"];
+}
+
+function qualityLog(execution, tests) {
+  return "Vsemu validation: " + JSON.stringify({version:vsemuRecipe, execution, tests,
+    lock:lockDigest, package:packageDigest});
+}
+
+async function publishArtifact(location, output, sha, tree, verifyBrowser) {
+  const stage = await mkdtemp(join(location,".candidate-"));
+  try {
+    const {manifest, entries} = parseVsemuArtifact(output,sha,tree);
+    for (const [path, bytes] of entries) {
+      const absolute = join(stage,"dist",path);
+      await mkdir(join(absolute,".."),{recursive:true});
+      await writeFile(absolute,bytes,{mode:0o644,flag:"wx"});
+    }
+    await writeFile(join(stage,"manifest.json"),JSON.stringify(manifest)+"\n",{mode:0o644,flag:"wx"});
+    const browser = await verifyBrowser(stage,manifest);
+    const destination = join(location,sha);
+    try { await rename(stage,destination); }
+    catch (error) {
+      if (error.code !== "EEXIST" && error.code !== "ENOTEMPTY") throw error;
+      const previous = await verifyVsemuArtifact(destination,sha,tree);
+      if (previous.digest !== manifest.digest) throw Error("Competing Vsemu artifact for the same candidate");
+    }
+    return {manifest,browser};
+  } finally {
+    await rm(stage,{recursive:true,force:true});
+  }
+}
+
+export async function testVsemuCandidate({project,tree,files,stage,sha,base,name}) {
+  if (!revision.test(sha) || !revision.test(base) || !["test-red","test-head","test","publish"].includes(stage))
+    throw Error("Invalid Vsemu validation inputs");
+  const git = async (...args) => (await run("git",["-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",...args],
+    {cwd:tree,maxBuffer:2**20})).stdout.trimEnd();
+  await git("diff-files","--quiet","--");
+  const executionTree = await git("write-tree");
+  const execution = {stage, tree:executionTree, productionRevision:stage === "test-red" ? base : sha, testRevision:sha};
+  if (!vsemuTestPaths.every(path=>files.includes(path))) throw Error("Missing a fixed Vsemu source check");
+  const tests = stage === "test-red"
+    ? (await git("diff","--name-only","--no-renames","-z",base,"--")).split("\0").filter(vsemuTestPath).sort()
+    : [...vsemuTestPaths];
+  if (!tests.length) throw Error("No changed Vsemu assertion test to validate against baseline");
+  const safeName = /^jam-check-[a-f0-9-]{36}$/.test(name);
+  if (!safeName || !/^sha256:[a-f0-9]{64}$/.test(project.image)) throw Error("Invalid pinned Vsemu runner");
+  const inputs = ["package.json","package-lock.json"];
+  const actual = await Promise.all(inputs.map(path=>readFile(join(tree,path)).then(digest)));
+  if (actual[0] !== packageDigest || actual[1] !== lockDigest)
+    throw Error("Vsemu package or lock differs from the pinned validation image");
+  const quality = qualityLog(execution,tests);
+  const sourcePaths = files.filter(path=>/^(?:src|scripts)\/[a-zA-Z0-9_-]+\.(?:m?js|py)$/.test(path));
+  const code = [...isolatedArgs(name),"--env","JAM_VSEMU_SOURCES="+JSON.stringify(sourcePaths),
+    ...mount(tree,"/code"),...mount(sourceCheck,"/gate/vsemu-source-check.mjs"),
+    ...mount(policy,"/gate/vsemu-validation.js"),...mount(unitTests,"/gate/vsemu-unit-tests.mjs"),
+    ...mount(unitReporter,"/gate/unit-reporter.mjs"),...mount(buildRunner,"/gate/vsemu-build-export.mjs")];
+  const command = (params,args=[]) => [...code,...args,"--entrypoint","sh",project.image,"-c",setup,"vsemu",...params];
+  const invoke = (args,maxBuffer=1024*1024) => run("docker",args,{timeout:85000,maxBuffer});
+  const verifyBrowser = async (folder,manifest) => {
+    const {stdout} = await invoke([...isolatedArgs(name+"-browser"),
+      ...mount(join(folder,"dist"),"/artifact"),...mount(join(folder,"manifest.json"),"/gate/manifest.json"),
+      ...mount(browserRunner,"/gate/vsemu-candidate-browser.mjs"),"--entrypoint","node",project.image,"/gate/vsemu-candidate-browser.mjs"]);
+    const evidence = JSON.parse(stdout);
+    if (evidence.revision !== sha || evidence.artifact !== manifest.digest ||
+        JSON.stringify(evidence.checks) !== JSON.stringify(checks)) throw Error("Vsemu Chromium evidence differs from the candidate");
+    return evidence;
+  };
+  try {
+    let unit;
+    try {
+      const {stdout} = await invoke(command(["--test","--test-concurrency=1","--test-reporter=/gate/unit-reporter.mjs",
+        "/gate/vsemu-unit-tests.mjs"],["--env","JAM_VSEMU_TESTS="+JSON.stringify(tests)]));
+      unit = stdout.trimEnd();
+      const receipts = unit.split("\n").filter(line=>line.startsWith("Unit results: "));
+      const summary = receipts.length===1 && JSON.parse(receipts[0].slice("Unit results: ".length));
+      if (!summary || summary.passed!==tests.length || summary.failed!==0 ||
+          summary.skipped || summary.todo || summary.aggregates || summary.incomplete)
+        throw Error("Vsemu gate did not complete every selected source check");
+    } catch (error) {
+      throw Error([quality,error.stdout?.trimEnd(),error.stderr?.slice(-4000),error.message?.slice(0,1000)].filter(Boolean).join("\n"));
+    }
+    let log = [quality,unit].join("\n");
+    if (stage === "test-red") return {tests, log};
+    if (stage === "test-head") return {tests, log};
+    const location = project.vsemuArtifactRoot;
+    const info = await lstat(location);
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022) || await realpath(location) !== location)
+      throw Error("Unsafe trusted Vsemu artifact directory");
+    const destination = join(location,sha);
+    const existing = await lstat(destination).catch(error=>{if(error.code==="ENOENT")return;throw error;});
+    let manifest, browser;
+    if (existing) {
+      if (!existing.isDirectory() || existing.uid !== process.getuid?.() || (existing.mode & 0o022))
+        throw Error("Unsafe cached Vsemu candidate directory");
+      manifest = await verifyVsemuArtifact(destination,sha,executionTree);
+      browser = await verifyBrowser(destination,manifest);
+    } else {
+      if (stage === "publish") throw Error("Vsemu publication requires the already tested immutable artifact");
+      const {stdout} = await invoke(command(["/gate/vsemu-build-export.mjs"]),40*1024*1024);
+      ({manifest,browser} = await publishArtifact(location,stdout,sha,executionTree,verifyBrowser));
+    }
+    log += "\nVsemu browser: "+JSON.stringify(browser);
+    return {tests, log, artifact:{digest:manifest.digest, tree:executionTree}};
+  } catch (error) {
+    throw Error("Validation failed for "+vsemuRecipe+"\n"+String(error.message).slice(-9000));
+  } finally {
+    await run("docker",["rm","-f",name,name+"-browser"],{timeout:10000}).catch(()=>{});
+  }
+}
+
+export async function confirmedVsemuArtifact(project, sha, expected) {
+  if (!expected || !revision.test(expected.tree) || !/^[a-f0-9]{64}$/.test(expected.digest))
+    throw Error("Publication has no exact reviewed Vsemu artifact");
+  const folder = join(project.vsemuArtifactRoot,sha);
+  if (await realpath(folder) !== folder) throw Error("Unsafe confirmed Vsemu artifact directory");
+  const actual = await verifyVsemuArtifact(folder,sha,expected.tree);
+  if (actual.digest !== expected.digest) throw Error("Confirmed Vsemu artifact differs from its reviewed digest");
+  return {tree:actual.tree,digest:actual.digest};
+}

@@ -9,7 +9,8 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 
 const run=promisify(execFile);
-const recipes=new Set(['node-strip','typescript-build','typescript-compiled']);
+const vsemuRecipe='vsemu-vue-site-v1';
+const recipes=new Set(['node-strip','typescript-build','typescript-compiled',vsemuRecipe]);
 const compiledRecipe='typescript-compiled';
 const ownRepository='alexmakeev/jam-bot';
 const ownRecipeImage='sha256:af6518a66aeaab0353568447cc00ecff09838cf969b22d1947ed5a9a2478f3c9';
@@ -55,6 +56,11 @@ export function projectRecipes(config) {
     if (!safeRepo.test(repo) || !project || !recipes.has(project.recipe) || typeof project.image!=='string' || !project.image || project.image.startsWith('-')) {
       throw Error('Invalid trusted project recipe');
     }
+    if (project.recipe===vsemuRecipe && (repo!=='alexmakeev/vsemu-ru' || project.releaseProfile?.repoId!==1448506403 ||
+        project.releaseProfile?.profileRef!=='main' || !/^sha256:[a-f0-9]{64}$/.test(project.image) ||
+        typeof project.vsemuArtifactRoot!=='string' || !project.vsemuArtifactRoot.startsWith('/') ||
+        project.qualityGate!==undefined || project.autoDeployCalculator || project.autoDeploySum))
+      throw Error('Invalid trusted Vsemu validation profile');
     if(project.qualityGate!==undefined&&project.qualityGate!=='development-static-v1')throw Error('Unknown Development quality gate');
   }
   return projects;
@@ -68,10 +74,11 @@ function selectedBrowserChecks(project,issues){
 }
 
 export function developmentRecipe(project,issue,deployed){
-  if(!project||project.qualityGate!=='development-static-v1'||!Number.isSafeInteger(issue)||issue<1)return;
+  if(!project||(project.qualityGate!=='development-static-v1' && project.recipe!==vsemuRecipe)||!Number.isSafeInteger(issue)||issue<1)return;
   const browser=selectedBrowserChecks(project,[issue]);
   const checks=['baseline','assertion-red','worker-green','combined-green'];
   if(browser.image)checks.push('browser-'+browser.site,...browser.checks.map(name=>'browser-'+name));
+  if(project.recipe===vsemuRecipe)checks.push('browser-vsemu');
   if(deployed)checks.push('deployed-svg');
   const publicationScope=project.recipe===compiledRecipe && issue===project.controlledIssue && !deployed &&
     project.releaseProfile?.profileRef==='dev' && !project.releaseProfile.recipe &&
@@ -169,6 +176,8 @@ async function runBrowser({html,source,server,baseline,sha,image,name,checks,sit
 }
 
 export async function testCandidate({project,tree,files,sha,base,name,approvedIssues=[],stage}) {
+  if (project.recipe===vsemuRecipe)
+    return (await import('./vsemu-validation.mjs')).testVsemuCandidate({project,tree,files,sha,base,name,stage});
   const compiled=project.recipe===compiledRecipe;
   const build=compiled||project.recipe==='typescript-build';
   if(compiled&&(project.image!==ownRecipeImage||project.qualityGate!=='development-static-v1'||

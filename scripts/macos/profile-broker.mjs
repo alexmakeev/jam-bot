@@ -26,6 +26,7 @@ const ciPublisher = config.ciPublisher;
 if (config.scopedPublisher && ciPublisher) throw Error('Publisher authority has two modes');
 const scopedPublisher = config.scopedPublisher ?? ciPublisher;
 const scopedProject = scopedPublisher && projects[scopedPublisher.scope?.repo];
+const vsemuProfile = scopedProject?.recipe === 'vsemu-vue-site-v1';
 const continuous = scopedPublisher?.continuous;
 if (continuous !== undefined) {
   const configInfo = await lstat(configurationPath);
@@ -41,6 +42,9 @@ if (continuous !== undefined) {
   if ([continuous.journalPath,dirname(configurationPath)].some(path=>!relative(root,path).startsWith('../')))
     throw Error('Continuous Task authority must be outside the request exchange');
 }
+if (Object.values(projects).some(project=>project.recipe==='vsemu-vue-site-v1') && (!vsemuProfile || !continuous))
+  throw Error('Vsemu validation requires its explicit continuous App publisher');
+const vsemuPolicy = vsemuProfile && await import('./runtime/vsemu-validation.js');
 const testEnrollment = ciPublisher && await (async()=>{
   if (typeof ciPublisher.enrollmentFile !== 'string' || !ciPublisher.enrollmentFile.startsWith('/') ||
       await realpath(ciPublisher.enrollmentFile) !== ciPublisher.enrollmentFile)
@@ -175,7 +179,11 @@ async function authorizedFiles(req,recovery=false){
     if(transition && req.repo===ownRepository && issue.id!==transition.issueId)throw Error('Own pilot issue identity changed');
     const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'),
       continuous ? {defaultClass:continuous.defaultClass,recovery} : undefined);
-    for(const path of paths)allowed.add(path);
+    for(const path of paths) {
+      if (vsemuProfile && (/^deploy\//.test(path) || ["scripts/publish.py","scripts/clear_cache.py"].includes(path)))
+        throw Error("Deployment control requires a separate release operation");
+      allowed.add(path);
+    }
   }
   if (ledger) ledger(continuous.journalPath,continuousScope,req.cards,recovery?'recover':'operation',req);
   return allowed;
@@ -184,7 +192,10 @@ async function authorizedFiles(req,recovery=false){
 async function reconcileContinuousPublication(req) {
   await authorizedFiles(req,true);
   await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
-  return {sha:req.sha,alreadyPublished:true,awaitDeployment:false};
+  const artifact = vsemuProfile
+    ? await (await import('./vsemu-validation.mjs')).confirmedVsemuArtifact(scopedProject,req.sha,req.artifact)
+    : undefined;
+  return {sha:req.sha,alreadyPublished:true,awaitDeployment:false,...(artifact?{artifact}:{})};
 }
 
 function requiresLiveAcceptance(req){
@@ -299,11 +310,14 @@ async function execute(dir) {
     await git(temp,['merge-base','--is-ancestor',req.base,req.sha]);
     await verifyCandidateScope(args=>git(temp,args),req,files,{regularFilesOnly:Boolean(continuous)});
     const tree=join(temp,'code');await git(temp,['worktree','add','--detach',tree,req.action==='test-red'?req.base:req.sha]);
-    if(req.action==='test-red')await overlayRedTests(args=>git(temp,args),args=>git(tree,args),req.sha);
+    if(req.action==='test-red')await overlayRedTests(args=>git(temp,args),args=>git(tree,args),req.sha,
+      vsemuPolicy?.vsemuTestPath);
     const filesForCandidate=(await git(tree,['ls-files','-z'])).split('\0').filter(Boolean);
-    const {tests,log}=await testCandidate({project:projects[req.repo],tree,files:filesForCandidate,stage:req.action,
+    const {tests,log,artifact}=await testCandidate({project:projects[req.repo],tree,files:filesForCandidate,stage:req.action,
       sha:req.sha,base:req.base,name:'jam-check-'+basename(dir),approvedIssues:req.cards.map(card=>card.issue)});
     if(req.action==='publish') {
+      if (vsemuProfile && (!artifact || artifact.digest!==req.artifact?.digest || artifact.tree!==req.artifact?.tree))
+        throw Error('Publication differs from the reviewed Vsemu artifact');
       const verifyWrite = async () => {
         await authorizedFiles(req);
         if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
@@ -322,7 +336,7 @@ async function execute(dir) {
       if(!(await git(temp,['ls-remote','origin',targetRef])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
     }
     const report=log.length<=32000?log:log.slice(0,4000)+'\n[Middle omitted; full report retained by the host]\n'+log.slice(-28000);
-    return {sha:req.sha,tests,log:report,awaitDeployment:req.action==='publish' && requiresLiveAcceptance(req)};
+    return {sha:req.sha,tests,log:report,...(artifact?{artifact}:{}),awaitDeployment:req.action==='publish' && requiresLiveAcceptance(req)};
   } finally {await rm(temp,{recursive:true,force:true});}
 }
 async function reply(dir) {

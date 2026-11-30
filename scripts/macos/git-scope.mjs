@@ -7,13 +7,14 @@ export async function fetchValidationBase(git, {action,base,expected}, targetHea
   else if (await git(['rev-parse','refs/heads/base']) !== base) throw Error('Candidate base is stale');
 }
 
-const unitTests = listing => listing.split('\0').filter(path => /^(?:test|tests)\/.*\.test\.[cm]?[jt]s$/.test(path));
+const defaultUnitPath = path => /^(?:test|tests)\/.*\.test\.[cm]?[jt]s$/.test(path);
 
-export async function overlayRedTests(git, worktreeGit, revision) {
-  const testFiles = unitTests(await git(['ls-tree','-r','--name-only','-z',revision]));
+export async function overlayRedTests(git, worktreeGit, revision, unitPath=defaultUnitPath) {
+  const paths = listing => listing.split('\0').filter(unitPath);
+  const testFiles = paths(await git(['ls-tree','-r','--name-only','-z',revision]));
   if (!testFiles.length) throw Error('No unit tests for RED validation');
   const candidateTests = new Set(testFiles);
-  const removedTests = unitTests(await worktreeGit(['ls-files','-z'])).filter(path => !candidateTests.has(path));
+  const removedTests = paths(await worktreeGit(['ls-files','-z'])).filter(path => !candidateTests.has(path));
   if (removedTests.length) await worktreeGit(['rm','--',...removedTests]);
   await worktreeGit(['checkout',revision,'--',...testFiles]);
 }

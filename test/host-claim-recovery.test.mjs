@@ -25,6 +25,7 @@ async function fixture(t) {
 	await writeFile(join(compiled, "profile-card.js"), "");
 	await writeFile(join(compiled, "continuous-task.js"), "");
 	await writeFile(join(compiled, "continuous-task-ledger.js"), "");
+	await writeFile(join(compiled, "vsemu-validation.js"), "");
 	const source = fileURLToPath(new URL("..", import.meta.url));
 	execFileSync(process.execPath, [
 		join(source, "scripts/install-publisher-layout.mjs"), source, compiled,

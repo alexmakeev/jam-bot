@@ -218,6 +218,7 @@ export interface TeammateJob {
 	signal: AbortSignal;
 	workspaceManifest?: string;
 	workspacePin?: string;
+	browserMcp?: string;
 	effort?: "low" | "medium" | "high";
 }
 
@@ -1066,6 +1067,7 @@ async function executeNativeJob({
 	signal,
 	workspaceManifest,
 	workspacePin,
+	browserMcp,
 	effort,
 }: TeammateJob) {
 	const config = await realpath(
@@ -1104,12 +1106,15 @@ async function executeNativeJob({
 				"mcp__jam_workspace__workspace_search",
 			]
 		: [];
-	const tools = ["Agent", "SendMessage", ...workspaceTools].join(",");
+	if (browserMcp && agentType !== "jam-integrator")
+		throw Error("Only the scoped Vsemu Integrator may receive browser tools");
+	const browserTools = browserMcp ? ["mcp__jam_vsemu_browser__browser_navigate", "mcp__jam_vsemu_browser__browser_snapshot"] : [];
+	const tools = ["Agent", "SendMessage", ...workspaceTools, ...browserTools].join(",");
 	const agents = {
 		[agentType]: {
 			description: "JAM-Bot " + agentType + " teammate",
 			prompt: system,
-			tools: ["SendMessage", ...workspaceTools],
+			tools: ["SendMessage", ...workspaceTools, ...browserTools],
 		},
 	};
 	const transcript = join(
@@ -1149,26 +1154,25 @@ async function executeNativeJob({
 		"--teammate-mode",
 		"in-process",
 		"--strict-mcp-config",
-		...(workspaceManifest
-			? [
-					"--mcp-config",
-					JSON.stringify({
-						mcpServers: {
-							jam_workspace: {
-								alwaysLoad: true,
-								command: process.execPath,
-								args: [
-									new URL("./workspace-mcp.js", import.meta.url).pathname,
-									workspaceManifest,
-									...(workspacePin
-										? [workspacePin, session, name, challenge]
-										: []),
-								],
-							},
+		...(workspaceManifest || browserMcp ? [
+			"--mcp-config",
+			JSON.stringify({
+				mcpServers: {
+					...(workspaceManifest ? {
+						jam_workspace: {
+							alwaysLoad: true,
+							command: process.execPath,
+							args: [
+								new URL("./workspace-mcp.js", import.meta.url).pathname,
+								workspaceManifest,
+								...(workspacePin ? [workspacePin, session, name, challenge] : []),
+							],
 						},
-					}),
-				]
-			: []),
+					} : {}),
+					...(browserMcp ? {jam_vsemu_browser: {type:"http", url:browserMcp}} : {}),
+				},
+			}),
+		] : []),
 		"--tools",
 		"Agent,SendMessage",
 		"--allowedTools",

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import MarkdownIt from "markdown-it";
 import { z } from "zod";
 import { claimJson, readJson } from "./storage.js";
+import { vsemuRecipe, vsemuTestPath } from "./vsemu-validation.js";
 import type { TaskApproval } from "./task-approval.js";
 
 const checks = {
@@ -15,6 +16,7 @@ const checks = {
 		"Run the full configured static and unit checks on the implementation and the same regression tests before implementation consultation.",
 	"combined-green":
 		"Validate the exact combined candidate with the configured static and unit suite.",
+	"browser-vsemu": "Run the complete lesson, quiz and persistence checks in Chromium on the exact immutable Vue artifact.",
 	"browser-sum":
 		"Run the configured sum calculator Chromium smoke suite on the exact combined candidate.",
 	"browser-calculator":
@@ -43,7 +45,7 @@ const recipeSchema = z
 	.strictObject({
 		version: z.literal(1),
 		issue: z.int().positive(),
-		recipe: z.enum(["node-strip", "typescript-build", "typescript-compiled"]),
+		recipe: z.enum(["node-strip", "typescript-build", "typescript-compiled", vsemuRecipe]),
 		identity: hash,
 		publicationScope: z.literal("dev-only").optional(),
 		checks: z.array(check).min(4).max(12),
@@ -110,7 +112,8 @@ export function developmentContract(
 		approval: digest(JSON.stringify(approval)),
 		base,
 		files,
-		tests: files.filter((path) => isUnitTest(path) && path.startsWith(folder)),
+		tests: files.filter(configured.recipe === vsemuRecipe
+			? vsemuTestPath : path => isUnitTest(path) && path.startsWith(folder)),
 		recipe: configured,
 	});
 	if (contract.recipe.issue !== issue)

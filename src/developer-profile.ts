@@ -12,6 +12,7 @@ import {
 	type IntegrationEvidenceCard,
 } from "./integration-evidence.js";
 import { redExecutionTree } from "./red-execution.js";
+import { usesVsemuValidation, vsemuRecipe, vsemuTestPath } from "./vsemu-validation.js";
 import { pinDevelopmentStage } from "./development-stage.js";
 import { createWorkspaceSnapshot } from "./workspace-snapshot.js";
 import { permitted as workspacePathAllowed } from "./workspace-reader.js";
@@ -23,6 +24,8 @@ import {
 	redStaticCorrections,
 	requireAssertionRed,
 	requireGreenQuality,
+	requireVsemuAssertionRed,
+	requireVsemuGreen,
 	developmentEvidenceVersion,
 } from "./development-evidence.js";
 import { publishRoleFailure, roleStageFailure } from "./role-failure.js";
@@ -183,14 +186,25 @@ async function recheckVerdicts(state: string, proofs: readonly NativeVerdictProo
 	for (const proof of proofs) await recheckNativeVerdict(state, proof);
 }
 const independentWorkspace = (topic: Topic) =>
-	(process.env.JAM_DEVELOPMENT_V2_REPOSITORIES ?? "")
+	usesVsemuValidation(topic) || (process.env.JAM_DEVELOPMENT_V2_REPOSITORIES ?? "")
 		.split(",")
 		.map((name) => name.trim())
 		.includes(topic.repository);
 const qualityScope = (p: ProfileRun, prefix: string) =>
-	(independentWorkspace(p.topic) ? developmentEvidenceVersion + ":" : "") +
+	(usesVsemuValidation(p.topic) ? vsemuRecipe + ":" : independentWorkspace(p.topic) ? developmentEvidenceVersion + ":" : "") +
 	prefix +
 	p.issue;
+
+const topicUnitPath = (topic: Topic) => usesVsemuValidation(topic) ? vsemuTestPath : isUnitTest;
+const topicRedTree = (topic: Topic, store: string, base: string, sha: string) =>
+	redExecutionTree(store,base,sha,topicUnitPath(topic));
+const requireTopicRed = (topic: Topic, ...args: Parameters<typeof requireAssertionRed>) =>
+	(usesVsemuValidation(topic) ? requireVsemuAssertionRed : requireAssertionRed)(...args);
+function requireTopicGreen(topic: Topic, log: string, sha: string, tree?: string, artifact?: {digest: string; tree: string}) {
+	return usesVsemuValidation(topic)
+		? requireVsemuGreen(log,sha,tree,artifact)
+		: requireGreenQuality(log,sha,tree);
+}
 
 async function pinRecipe(
 	state: string,
@@ -755,7 +769,7 @@ async function redTest(
 	);
 	const tests =
 		(await savedDevelopmentContract(dir))?.tests ??
-		p.card.files.filter(isUnitTest);
+		p.card.files.filter(topicUnitPath(p.topic));
 	const cards = [await brokerCard(p.state, p.issue, p.approval)];
 	if (!tests.length)
 		throw Error(
@@ -783,7 +797,7 @@ async function redTest(
 		if (baseline.sha !== project.base)
 			throw Error("TDD baseline returned an unexpected revision");
 		if (independentWorkspace(p.topic))
-			requireGreenQuality(
+			requireTopicGreen(p.topic,
 				baseline.log ?? "",
 				project.base,
 				await git(project.store, "rev-parse", project.base + "^{tree}"),
@@ -796,7 +810,7 @@ async function redTest(
 			throw Error(
 				"Saved TDD baseline differs from the assigned production base",
 			);
-		requireGreenQuality(
+		requireTopicGreen(p.topic,
 			baseline.log,
 			project.base,
 			await git(project.store, "rev-parse", project.base + "^{tree}"),
@@ -804,9 +818,9 @@ async function redTest(
 	}
 	if (saved) {
 		if (independentWorkspace(p.topic))
-			requireAssertionRed(saved.log, saved.sha, {
+			requireTopicRed(p.topic, saved.log, saved.sha, {
 				productionRevision: project.base,
-				tree: await redExecutionTree(project.store, project.base, saved.sha),
+				tree: await topicRedTree(p.topic, project.store, project.base, saved.sha),
 			});
 		return saved;
 	}
@@ -831,7 +845,7 @@ async function redTest(
 			feedback =
 				redStaticCorrections(rejected.log, rejected.sha, {
 					productionRevision: project.base,
-					tree: await redExecutionTree(
+					tree: await topicRedTree(p.topic,
 						project.store,
 						project.base,
 						rejected.sha,
@@ -904,7 +918,7 @@ async function redTest(
 			if (strict) {
 				const expected = {
 					productionRevision: project.base,
-					tree: await redExecutionTree(project.store, project.base, sha),
+					tree: await topicRedTree(p.topic, project.store, project.base, sha),
 				};
 				if (!pass && redStaticCorrections(log, sha, expected)) {
 					rejected = { sha, log };
@@ -917,7 +931,7 @@ async function redTest(
 					);
 					continue;
 				}
-				requireAssertionRed(log, sha, expected);
+				requireTopicRed(p.topic, log, sha, expected);
 			} else if (
 				!/AssertionError|ERR_ASSERTION/.test(log) ||
 				!/# fail [1-9]/.test(log)
@@ -953,7 +967,7 @@ async function reproveRefinedRed(
 	const red = await readJson<{ sha: string; log: string }>(redPath);
 	const tests =
 			(await savedDevelopmentContract(dir))?.tests ??
-			p.card.files.filter(isUnitTest),
+			p.card.files.filter(topicUnitPath(p.topic)),
 		rejectionPath = refinementRejection(p.state, p.issue, requested);
 	let rejection = await readJson<{ sha: string; log: string }>(
 		rejectionPath,
@@ -989,7 +1003,7 @@ async function reproveRefinedRed(
 		if (rejection) {
 			const feedback = redStaticCorrections(rejection.log, requested, {
 				productionRevision: project.base,
-				tree: await redExecutionTree(project.store, project.base, requested),
+				tree: await topicRedTree(p.topic, project.store, project.base, requested),
 			});
 			if (rejection.sha !== requested || !feedback)
 				throw Error(
@@ -1031,10 +1045,10 @@ async function reproveRefinedRed(
 		}
 		const expected = {
 			productionRevision: project.base,
-			tree: await redExecutionTree(project.store, project.base, sha),
+			tree: await topicRedTree(p.topic, project.store, project.base, sha),
 		};
 		if (red.sha === sha) {
-			requireAssertionRed(red.log, sha, expected);
+			requireTopicRed(p.topic, red.log, sha, expected);
 			return sha;
 		}
 		try {
@@ -1072,7 +1086,7 @@ async function reproveRefinedRed(
 				);
 				continue;
 			}
-			requireAssertionRed(error.message, sha, expected);
+			requireTopicRed(p.topic, error.message, sha, expected);
 			await atomicJson(join(dir, "tdd-red-" + red.sha + ".json"), red);
 			await atomicJson(redPath, { sha, log: error.message });
 			return sha;
@@ -1110,14 +1124,14 @@ async function prepareReview(
 			throw Error(
 				"Saved TDD baseline differs from the assigned production base",
 			);
-		requireGreenQuality(
+		requireTopicGreen(p.topic,
 			baseline.log,
 			project.base,
 			await git(project.store, "rev-parse", project.base + "^{tree}"),
 		);
-		requireAssertionRed(red.log, red.sha, {
+		requireTopicRed(p.topic, red.log, red.sha, {
 			productionRevision: project.base,
-			tree: await redExecutionTree(project.store, project.base, red.sha),
+			tree: await topicRedTree(p.topic, project.store, project.base, red.sha),
 		});
 	}
 	const validationPath = join(
@@ -1155,7 +1169,7 @@ async function prepareReview(
 			);
 			tests = result.log ?? "";
 			if (independentWorkspace(p.topic))
-				requireGreenQuality(
+				requireTopicGreen(p.topic,
 					tests,
 					sha,
 					await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -1189,7 +1203,7 @@ async function prepareReview(
 		);
 	const { tests, passing, executed, elapsedMs } = validated;
 	if (passing && independentWorkspace(p.topic))
-		requireGreenQuality(
+		requireTopicGreen(p.topic,
 			tests,
 			sha,
 			await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -1369,7 +1383,7 @@ async function reviewedImplementation(
 					},
 				));
             const correctionPass = attempt > 0 || Boolean(correction);
-            const editPaths = correctionPass ? p.card.files : p.card.files.filter((path) => !isUnitTest(path));
+            const editPaths = correctionPass ? p.card.files : p.card.files.filter((path) => !topicUnitPath(p.topic)(path));
 			proposed = repairStarted
 				? prior?.sha
 				: await implementationCommit(
@@ -1466,7 +1480,7 @@ async function reviewedImplementation(
 	let reviewPassed = false;
 	let reviewOutcome: import("./native-role-outcome.js").NativeRoleOutcome | undefined;
 		if (passing && independentWorkspace(p.topic))
-			requireGreenQuality(tests, sha);
+			requireTopicGreen(p.topic, tests, sha);
 		if (!passing) {
 			feedback =
 				"Fix the implementation until the full unit suite passes. Consultants are not called while tests fail.\n" +
@@ -2193,7 +2207,7 @@ export async function validateReviewedHead(
 		});
 		if (cached?.sha === sha) {
 			if (independentWorkspace(runtime.topic))
-				requireGreenQuality(
+				requireTopicGreen(runtime.topic,
 					cached.log ?? "",
 					sha,
 					await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -2222,7 +2236,7 @@ export async function validateReviewedHead(
 		if (checked.sha !== sha)
 			throw Error("Validation returned a different revision");
 		if (independentWorkspace(runtime.topic))
-			requireGreenQuality(
+			requireTopicGreen(runtime.topic,
 				checked.log ?? "",
 				sha,
 				await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -2685,6 +2699,7 @@ export async function integrateReady(
 		const publishReceipt = join(dir, "published.json");
 		let publication = await readJson<{
 			sha: string;
+			artifact?: {digest: string; tree: string};
 			awaitDeployment?: boolean;
 		}>(publishReceipt).catch((e: NodeJS.ErrnoException) => {
 			if (e.code !== "ENOENT") throw e;
@@ -2696,6 +2711,10 @@ export async function integrateReady(
 		).catch((e: NodeJS.ErrnoException) => {
 			if (e.code !== "ENOENT") throw e;
 		});
+		if (usesVsemuValidation(topic) && (pending || publication) &&
+			(!pending?.artifact || (publication && (publication.artifact?.digest !== pending.artifact.digest ||
+				publication.artifact?.tree !== pending.artifact.tree))))
+			throw Error("Vsemu publication requires its exact reviewed artifact");
 		const publicationProofs = pending?.nativeVerdicts;
 		if (members.length && (pending || publication)) {
 			const verdict = publicationProofs?.at(-1);
@@ -2734,7 +2753,10 @@ export async function integrateReady(
 					{ ...pendingRequest, action: "publication-status" },
 					signal,
 				);
-				if (publication.sha !== candidate.sha)
+				if (publication.sha !== candidate.sha ||
+					(usesVsemuValidation(topic) && (!pending.artifact ||
+						publication.artifact?.digest !== pending.artifact.digest ||
+						publication.artifact?.tree !== pending.artifact.tree)))
 					throw Error(
 						"Publication to " + targetBranch + " requires reconciliation with the confirmed revision",
 					);
@@ -2920,13 +2942,13 @@ export async function integrateReady(
 					},
 				));
 			if (!tested) return;
-			await atomicJson(join(dir, "tests.json"), tested);
 			if (independentWorkspace(topic))
-				requireGreenQuality(
-					tested.log ?? "",
-					candidate.sha,
+				requireTopicGreen(
+					topic, tested.log ?? "", candidate.sha,
 					await git(store, "rev-parse", candidate.sha + "^{tree}"),
+					tested.artifact,
 				);
+			await atomicJson(join(dir, "tests.json"), tested);
 			const workspacePath = join(
 				dir,
 				"review-workspace-" + queue.reviewRound(batch.id) + ".json",
@@ -3110,15 +3132,17 @@ export async function integrateReady(
 			await verifyApproval();
 			await verifyBatchDependencies();
 			await checkNativeReports?.(entries);
-			const publish = { action: "publish" as const, ...req };
+			const publish = { action: "publish" as const, ...req, ...(tested.artifact ? {artifact:tested.artifact} : {}) };
 			const nativeVerdicts = review.nativeProof && [...proofs, review.nativeProof];
 			if (nativeVerdict && !nativeVerdicts)
 				throw Error("Native batch PASS has no original authority");
 			if (nativeVerdicts) await recheckVerdicts(state, nativeVerdicts);
 			await atomicJson(join(dir, "publication-intent.json"), { ...publish, ...(nativeVerdicts ? { nativeVerdicts } : {}) });
 			publication = await exchange(store, publish, signal);
-			if (publication.sha !== candidate.sha)
-				throw Error("Publisher returned a different " + targetBranch + " revision");
+			if (publication.sha !== candidate.sha ||
+				(usesVsemuValidation(topic) && (publication.artifact?.digest !== tested.artifact?.digest ||
+					publication.artifact?.tree !== tested.artifact?.tree)))
+				throw Error("Publisher returned a different " + targetBranch + " revision or artifact");
 			await atomicJson(publishReceipt, publication);
 			published = true;
 		}

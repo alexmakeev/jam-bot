@@ -23,8 +23,14 @@ const hostModules = [
   "static-quality.mjs",
   "unit-reporter.mjs",
   "validation-recovery.mjs",
+  "vsemu-build-export.mjs",
+  "vsemu-candidate-browser.mjs",
+  "vsemu-dev-activation.mjs",
+  "vsemu-source-check.mjs",
+  "vsemu-unit-tests.mjs",
+  "vsemu-validation.mjs",
 ];
-const compiledModules = ["broker-approval.js", "continuous-task.js", "continuous-task-ledger.js", "profile-card.js", "project-values-reader.js"];
+const compiledModules = ["broker-approval.js", "continuous-task.js", "continuous-task-ledger.js", "profile-card.js", "project-values-reader.js", "vsemu-validation.js"];
 const onboardingModules = [
   "app-publisher-credential.mjs",
   "app-publisher-git-helper.mjs",

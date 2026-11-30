@@ -94,6 +94,7 @@ interface Request {
 	sha?: string;
 	base?: string;
 	expected?: string;
+	artifact?: {digest: string; tree: string};
 	cards?: { issue: number; approval: TaskApproval; recipeIdentity?: string }[];
 }
 export interface WorkspaceInspection {
@@ -202,6 +203,7 @@ export interface BrokerResult {
 	advice?: Advice[];
 	inspection?: WorkspaceInspection;
 	dev?: string;
+	artifact?: {digest: string; tree: string};
 	tests?: string[];
 	log?: string;
 	alreadyPublished?: boolean;
