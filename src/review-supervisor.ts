@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { atomicJson, readJson } from "./storage.js";
 import {
+	confirmClosedVsemuReceipt,
 	mailboxReceipt,
 	nativeDispatchRefused,
 	nativeWorkspaceEvidence,
@@ -17,7 +18,7 @@ import {
 import {
 	runRoleStage,
 	nativeRoleType,
-	scopedVsemuWorkspaceMailbox,
+	scopedVsemuProviderMailbox,
 	type RoleStage,
 } from "./role-harness.js";
 import { reportedRuntimeBlocker, RoleStageFailure } from "./role-failure.js";
@@ -105,9 +106,12 @@ export async function roleRefused(
 
 export async function observe(job: RoleStage, attempt: Attempt,
 	config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude")) {
-	if (await roleRefused(job, attempt, config)) return { refused: true };
+	const vsemuProvider = scopedVsemuProviderMailbox(job);
+	const closedAt = attempt.completedAt ?? attempt.endedAt;
+	const original = vsemuProvider && !job.workspaceManifest ? {...attempt, completedAt:closedAt} : attempt;
+	if (await roleRefused(job, original, config)) return { refused: true };
 	const name = job.role + "-" + job.issue + "-" + attempt.challenge.slice(0, 6);
-	const vsemuWorkspace=scopedVsemuWorkspaceMailbox(job);
+	const vsemuWorkspace = vsemuProvider && job.workspaceManifest;
 	const sessions = [
 		...new Set(
 			vsemuWorkspace ? [attempt.challenge] : job.workspaceManifest ? [attempt.challenge, job.session] : [job.session],
@@ -120,16 +124,22 @@ export async function observe(job: RoleStage, attempt: Attempt,
 	const receipts = [];
 	for (const session of sessions) {
 		for (const agentType of types) {
-			const receipt = await mailboxReceipt({
+			const query = {
 				config,
 				cwd: job.cwd,
 				session,
 				name,
 				challenge: attempt.challenge,
 				agentType,
-				...(vsemuWorkspace ? {verifiedSend:"vsemu-workspace" as const} : {}),
-			});
-			if (receipt) receipts.push(receipt);
+				...(vsemuProvider ? {verifiedSend:"vsemu-provider" as const} : {}),
+			};
+			const receipt = await mailboxReceipt(query);
+			if (!receipt) continue;
+			if (vsemuProvider && !job.workspaceManifest) {
+				if (process.platform !== "linux" || await nativeLeadOccupied(job.state)) return { live: true };
+				receipts.push(await confirmClosedVsemuReceipt(query, receipt, attempt.startedAt, job.signal,
+					closedAt));
+			} else receipts.push(receipt);
 		}
 	}
 	if (receipts.length > 1)

@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { observe } from "../src/review-supervisor.js";
 import { tmpdir } from "node:os";
-import { enrolledVsemuMailbox, scopedVsemuWorkspaceMailbox } from "../src/role-harness.js";
+import { enrolledVsemuMailbox, scopedVsemuProviderMailbox } from "../src/role-harness.js";
 import {
+	confirmClosedVsemuReceipt,
 	exactNativeTerminalSubmission,
 	nativeFollowupReceipt,
 	mailboxReceipt,
@@ -62,13 +65,13 @@ test("browser mailbox requires the original successful send in one exact machine
 	const write=(path:string,rows:unknown[])=>writeFile(path,rows.map(value=>JSON.stringify(value)).join("\n")+"\n");
 	const leads=(...copies:unknown[])=>write(prefix+".jsonl",[spawn,spawn,spawnResult,...copies]);
 	const workers=(...ack:unknown[])=>write(subagent+".jsonl",[send,send,...ack]);
-	const inspect=(verifiedSend:"browser"|"vsemu-workspace"="browser")=>
+	const inspect=(verifiedSend:"browser"|"vsemu-provider"="browser")=>
 		mailboxReceipt({config,cwd,session,name,agentType,challenge,verifiedSend});
 
 	await workers(sent(true));
 	await leads(copy());
 	assert.equal((await inspect())?.output,body.slice(challenge.length+1));
-	assert.equal((await inspect("vsemu-workspace"))?.output,body.slice(challenge.length+1));
+	assert.equal((await inspect("vsemu-provider"))?.output,body.slice(challenge.length+1));
 	for (const forged of [
 		copy(message,{isMeta:false}),copy(message,{isMeta:true,cwd:"/other"}),
 		copy(message,{isMeta:true,agentId:"other"}),copy(message,{isMeta:true,sessionId:"stale"}),
@@ -77,40 +80,107 @@ test("browser mailbox requires the original successful send in one exact machine
 	]) {
 		await leads(forged);
 		assert.equal(await inspect(),undefined);
-		assert.equal(await inspect("vsemu-workspace"),undefined);
+		assert.equal(await inspect("vsemu-provider"),undefined);
 	}
 	await leads(copy(),copy());
 	await assert.rejects(inspect(),/Ambiguous native browser mailbox delivery/);
-	await assert.rejects(inspect("vsemu-workspace"),/Ambiguous native Vsemu workspace mailbox delivery/);
+	await assert.rejects(inspect("vsemu-provider"),/Ambiguous native Vsemu provider mailbox delivery/);
 	await leads(copy());
 	await workers(sent(false));
 	await assert.rejects(inspect(),/did not succeed/);
-	await assert.rejects(inspect("vsemu-workspace"),/did not succeed/);
+	await assert.rejects(inspect("vsemu-provider"),/did not succeed/);
 	await workers(sent(true,"wrong-handle"));
 	assert.equal(await inspect(),undefined);
-	assert.equal(await inspect("vsemu-workspace"),undefined);
+	assert.equal(await inspect("vsemu-provider"),undefined);
 	await workers(sent(true));
 	await write(prefix+".jsonl",[{...spawn,cwd:"/other-actor"},spawnResult,copy()]);
-	assert.equal(await inspect("vsemu-workspace"),undefined);
+	assert.equal(await inspect("vsemu-provider"),undefined);
 });
 
-test("verified Vsemu mailbox is confined to its installed native workspace roles", () => {
+test("verified Vsemu mailbox is confined to its installed native provider roles", () => {
 	const topic={repoId:1448506403,repository:"alexmakeev/vsemu-ru",installation:20,cwd:"/fixture",
 		continuous:{server:"fixture",app:1,account:2,installation:20,repoId:1448506403,
 			repository:"alexmakeev/vsemu-ru",generation:2,targetBranch:"main" as const,defaultClass:"development" as const}};
-	const workspaceManifest="/fixture/manifest";
-	const vsemuMailbox=enrolledVsemuMailbox(topic,workspaceManifest);
+	const vsemuMailbox = enrolledVsemuMailbox(topic);
 	assert.deepEqual(vsemuMailbox,{repoId:topic.repoId,repository:topic.repository});
 	for (const role of ["architect","assignment","developer","designer","integrator","consultant"] as const)
-		assert.equal(scopedVsemuWorkspaceMailbox({role,workspaceManifest,vsemuMailbox}),true);
-	assert.equal(enrolledVsemuMailbox({...topic,continuous:undefined},workspaceManifest),undefined);
-	assert.equal(enrolledVsemuMailbox({...topic,repository:"owner/control"},workspaceManifest),undefined);
-	assert.equal(enrolledVsemuMailbox(topic),undefined);
-	assert.throws(()=>scopedVsemuWorkspaceMailbox({role:"architect",workspaceManifest,
+		assert.equal(scopedVsemuProviderMailbox({role,vsemuMailbox}),true);
+	assert.equal(enrolledVsemuMailbox({...topic,continuous:undefined}),undefined);
+	assert.equal(enrolledVsemuMailbox({...topic,repository:"owner/control"}),undefined);
+	assert.throws(()=>scopedVsemuProviderMailbox({role:"architect",
 		vsemuMailbox:{repoId:999,repository:topic.repository}}),/Invalid.*scope/);
-	assert.throws(()=>scopedVsemuWorkspaceMailbox({role:"architect",vsemuMailbox}),/Invalid.*scope/);
-	assert.throws(()=>scopedVsemuWorkspaceMailbox({role:"developer",workspaceManifest,vsemuMailbox,structured:true}),
+	assert.equal(scopedVsemuProviderMailbox({role:"architect",vsemuMailbox}),true);
+	assert.throws(()=>scopedVsemuProviderMailbox({role:"developer",vsemuMailbox,structured:true}),
 		/Invalid.*scope/);
+});
+
+test("ordinary scoped Vsemu role observes the pinned native reply without a workspace grant", {skip:process.platform !== "linux"}, async t => {
+	const root = await mkdtemp(join(tmpdir(), "jam-vsemu-role-receipt-"));
+	t.after(() => rm(root, {recursive:true,force:true}));
+	const fixturePath = new URL("../../test/fixtures/native-2.1.325-mailbox.json", import.meta.url);
+	const {verifiedProviderTrailer:trailer} = JSON.parse(await readFile(fixturePath,"utf8"));
+	assert.equal(Buffer.byteLength(trailer),641);
+	assert.equal(createHash("sha256").update(trailer).digest("hex"),"4a0e699f6c841436cbc586878c215da95fce4b1553ed604f8f1dc205b8f68ae3");
+	const session = "775b37ab-e266-48b8-99c9-11ca0453539c";
+	const challenge = "9efb6152-4950-42ff-8672-2d0e8b964cbd";
+	const cwd = "/fixture/lead", config = root, issue = 8, role = "assignment";
+	const name = role+"-"+issue+"-"+challenge.slice(0,6), agentType = "jam-assignment", handle = "member";
+	const prefix = join(config,"projects","-fixture-lead",session);
+	const worker = join(prefix,"subagents","agent-"+handle);
+	await mkdir(join(prefix,"subagents"),{recursive:true});
+	await writeFile(worker+".meta.json",JSON.stringify({name,teamName:"session-"+session.slice(0,8),
+		taskKind:"in_process_teammate",customAgentType:agentType,spawnedAgentType:agentType}));
+	const output = "A".repeat(8023-challenge.length-1);
+	const body = challenge+"\n"+output;
+	const wire = 'Another Claude session sent a message:\n<agent-message from="'+name+'">\n'+body+'\n</agent-message>'+trailer;
+	const row = (type:string,content:unknown,fields={}) => ({sessionId:session,cwd,type,message:{content},...fields});
+	const spawn = row("assistant",[{type:"tool_use",name:"Agent",id:"spawn",input:{name,subagent_type:agentType,prompt:challenge}}]);
+	const spawned = row("user",[{type:"tool_result",tool_use_id:"spawn",content:"agent_id: "+handle}]);
+	const send = row("assistant",[{type:"tool_use",name:"SendMessage",id:"send",input:{to:"main",message:body}}],{agentId:handle});
+	const ack = row("user",[{type:"tool_result",tool_use_id:"send",content:JSON.stringify({success:true})}],{agentId:handle});
+	const write = (path:string, ...records:unknown[]) => writeFile(path,records.map(value=>JSON.stringify(value)).join("\n")+"\n");
+	const leadLog = prefix+".jsonl", workerLog = worker+".jsonl";
+	const match = row("user",wire,{isMeta:true});
+	await write(leadLog,spawn,spawned,match);
+	await write(workerLog,send,ack);
+	const state = join(root,"fixture");
+	const signal = AbortSignal.timeout(10000);
+	const job = {state,cwd,session,role,issue,signal,input:"Original stage scope",
+		vsemuMailbox:{repository:"alexmakeev/vsemu-ru",repoId:1448506403}} as const;
+	const attempt = {challenge,startedAt:Date.parse("2026-11-30T21:50:33Z"),endedAt:Date.parse("2026-11-30T21:51:34Z")} as const;
+	assert.deepEqual(await observe({...job,vsemuMailbox:undefined},attempt,config),{receipt:undefined});
+	const observed = await observe(job,attempt,config);
+	assert.equal(observed.receipt?.output,output);
+	const query = {config,cwd,session,name,agentType,challenge,verifiedSend:"vsemu-provider"} as const;
+	const prior = observed.receipt!;
+	for (const rejected of [
+		row("user",wire,{isMeta:false}),row("user",wire,{isMeta:true,sessionId:"wrong"}),
+		row("user",wire.replace(trailer,trailer.slice(0,-1)+"?"),{isMeta:true}),
+		row("user",wire.replace(output,output.slice(0,4000)),{isMeta:true}),
+	]) {
+		await write(leadLog,spawn,spawned,rejected);
+		await assert.rejects(confirmClosedVsemuReceipt(query,prior,attempt.startedAt,signal),/output changed/);
+	}
+	await write(leadLog,spawn,spawned,match,match);
+	await assert.rejects(confirmClosedVsemuReceipt(query,prior,attempt.startedAt,signal),/Ambiguous native/);
+	await write(leadLog,spawn,spawned,match);
+	await appendFile(workerLog,JSON.stringify(row("user",[{type:"tool_result",tool_use_id:"send",content:'{"success":false}'}],{agentId:handle}))+"\n");
+	await assert.rejects(confirmClosedVsemuReceipt(query,prior,attempt.startedAt,signal),/did not succeed/);
+	const failureAt = "2026-11-30T21:51:33Z";
+	const failed = row("assistant",[],{timestamp:failureAt,agentId:handle,isApiErrorMessage:true,error:"authentication_failed"});
+	await write(workerLog,send,ack,{...failed,timestamp:"2026-11-30T21:50:32Z"});
+	assert.equal((await confirmClosedVsemuReceipt(query,prior,attempt.startedAt,signal)).output,output);
+	const later = {timestamp:"2026-11-30T21:51:55Z"};
+	await write(leadLog,spawn,spawned,match,
+		{...row("assistant",[],later),isApiErrorMessage:true,error:"authentication_failed"},
+		{...row("system",[],later),subtype:"model_refusal_no_fallback"});
+	assert.equal((await observe(job,attempt,config)).receipt?.output.length,output.length);
+	await write(leadLog,spawn,spawned,match);
+	await write(workerLog,send,ack,failed);
+	await assert.rejects(confirmClosedVsemuReceipt(query,prior,attempt.startedAt,signal),/authentication failed/);
+	await write(workerLog,send,ack,{...row("system",[],{timestamp:failureAt,agentId:handle}),subtype:"model_refusal_no_fallback"});
+	await assert.rejects(confirmClosedVsemuReceipt(query,prior,attempt.startedAt,signal),/model refused/);
+	await assert.rejects(confirmClosedVsemuReceipt(query,prior,attempt.startedAt,AbortSignal.abort(Error("caller abort"))),/caller abort/);
 });
 
 test("terminal submission waits for active bracketed paste and evidence of the staged buffer", () => {

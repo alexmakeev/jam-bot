@@ -408,7 +408,7 @@ async function stage(
 				input: text,
 				signal: p.signal,
 				workspaceManifest,
-				vsemuMailbox:enrolledVsemuMailbox(p.topic,workspaceManifest),
+				vsemuMailbox: structured || p.nativeStage?.nativeReports ? undefined : enrolledVsemuMailbox(p.topic),
 				...(controlReport ? {controlReport: true as const} : {}),
         ...(structured ? {structured, workspaceIdentity, redRetry, ...(p.nativeStage?.fileOutput ? {fileEdits} : {}), ...(filePrompt ? {filePrompt} : {})} : {}),
 				...(p.nativeStage?.nativeReports && fileEdits ? {fileEdits} : {}),
@@ -1570,7 +1570,8 @@ async function reviewedImplementation(
 					signal: p.signal,
 					input: evidence.input,
 					nativeVerdict,
-					vsemuMailbox:enrolledVsemuMailbox(p.topic,workspace?.manifestPath),
+					vsemuMailbox: nativeVerdict || p.nativeStage?.structuredReports || p.nativeStage?.nativeReports
+						? undefined : enrolledVsemuMailbox(p.topic),
 					...(workspace ? { workspaceManifest: workspace.manifestPath } : {}),
 				},
 				async (reason) =>
@@ -2459,7 +2460,7 @@ async function diagnoseIntegration(
 				issue: entries[0]!.issue,
 				signal,
 				input,
-				vsemuMailbox:enrolledVsemuMailbox(topic,workspace?.manifestPath),
+				vsemuMailbox: native ? undefined : enrolledVsemuMailbox(topic),
 				...(native && workspace ? { nativeVerdict: {
 					...native.batch, kind,
 					evidence: fingerprint(JSON.stringify([native.failure, input, prior])),

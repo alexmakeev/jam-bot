@@ -227,7 +227,7 @@ export interface TeammateJob {
 	workspacePin?: string;
 	browserMcp?: string;
 	browserLease?: VsemuBrowserLease;
-	vsemuWorkspaceMailbox?: true;
+	vsemuProviderMailbox?: true;
 	effort?: "low" | "medium" | "high";
 }
 
@@ -239,7 +239,7 @@ interface ReceiptQuery {
 	agentType: string;
 	challenge: string;
 	expected?: string;
-	verifiedSend?: true | "browser" | "vsemu-workspace";
+	verifiedSend?: true | "browser" | "vsemu-provider";
 }
 
 async function nativeSpawn({
@@ -279,10 +279,10 @@ async function nativeSpawn({
 	const leadRows = (await rows(prefix + ".jsonl")).filter(
 		(r) => r.sessionId === session,
 	);
-	const workspaceMailbox=verifiedSend==="vsemu-workspace";
+	const providerMailbox=verifiedSend==="vsemu-provider";
 	const blocks = leadRows.flatMap(row => {
 		if (!Array.isArray(row.message?.content)) return [];
-		if (!workspaceMailbox) return row.message.content;
+		if (!providerMailbox) return row.message.content;
 		if (row.cwd!==cwd || row.agentId) return [];
 		return row.message.content.filter(block => (row.type==="assistant" && block.type==="tool_use") ||
 			(row.type==="user" && block.type==="tool_result"));
@@ -383,7 +383,7 @@ export async function mailboxReceipt(query: ReceiptQuery) {
 	const { leadRows, workerRows, handle, team } = spawn;
 	if (query.verifiedSend) {
 		const browser = query.verifiedSend === "browser";
-		const providerMetadata = browser || query.verifiedSend === "vsemu-workspace";
+		const providerMetadata = browser || query.verifiedSend === "vsemu-provider";
 		const sent = sendResult(workerRows.filter(row =>
 			row.sessionId === query.session && row.cwd === query.cwd && row.agentId === handle),
 		to => to === "main" || to === "team-lead", body => providerMetadata
@@ -395,7 +395,7 @@ export async function mailboxReceipt(query: ReceiptQuery) {
 			? nativeMailboxBodies(row.message.content,name,providerMetadata).filter(body => body === sent.message)
 			: []);
 		if (copies.length > 1) {
-			const kind = browser ? "browser" : providerMetadata ? "Vsemu workspace" : "bootstrap";
+			const kind = browser ? "browser" : providerMetadata ? "Vsemu provider" : "bootstrap";
 			throw Error("Ambiguous native " + kind + " mailbox delivery");
 		}
 		if (copies.length === 1) return {
@@ -466,6 +466,35 @@ export async function mailboxReceipt(query: ReceiptQuery) {
 					? deliveries[0]!.trimStart().slice(challenge.length + 1)
 					: deliveries[0]!.trim(),
 		};
+}
+
+export async function confirmClosedVsemuReceipt(
+	query: ReceiptQuery,
+	receipt: NonNullable<Awaited<ReturnType<typeof mailboxReceipt>>>,
+	startedAt: number,
+	signal: AbortSignal,
+	completedAt = Date.now(),
+) {
+	signal.throwIfAborted();
+	if (await nativeDispatchRefused(query, startedAt, completedAt))
+		throw Error("Native model refused this stage; preserve the candidate and reconcile before further work");
+	const spawn = await nativeSpawn(query);
+	if (!spawn)
+		throw Error("Native teammate changed after receipt; reconcile the original dispatch");
+	const authentication = (row: Row) => {
+		const recorded = Date.parse(row.timestamp ?? "");
+		return row.type === "assistant" && row.cwd === query.cwd && row.isApiErrorMessage === true &&
+			row.error === "authentication_failed" && recorded >= startedAt && recorded <= completedAt;
+	};
+	if (spawn.leadRows.some(row => !row.agentId && authentication(row)) ||
+		spawn.workerRows.some(row => row.sessionId === query.session && row.agentId === spawn.handle && authentication(row)))
+		throw Error("Native teammate authentication failed; preserve the original dispatch");
+	const confirmed = await mailboxReceipt(query);
+	if (!confirmed?.output.trim() || confirmed.output !== receipt.output ||
+		confirmed.developer !== receipt.developer || confirmed.nativeMember !== receipt.nativeMember)
+		throw Error("Native teammate output changed after receipt; reconcile the original dispatch");
+	signal.throwIfAborted();
+	return confirmed;
 }
 
 export async function teammateReceipt(
@@ -1110,7 +1139,7 @@ async function executeNativeJob({
 	workspacePin,
 	browserMcp,
 	browserLease,
-	vsemuWorkspaceMailbox,
+	vsemuProviderMailbox,
 	effort,
 }: TeammateJob) {
 	const config = await realpath(
@@ -1142,9 +1171,13 @@ async function executeNativeJob({
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
 	}
-	if (vsemuWorkspaceMailbox && (!workspaceManifest ||
-		!/^jam-(?:architect|assignment|developer|designer|integrator|consultant)-workspace-v1$/.test(agentType)))
-		throw Error("Vsemu verified mailbox requires its standard native workspace role");
+	if (vsemuProviderMailbox) {
+		const nativeRole = /^jam-(architect|assignment|developer|designer|integrator|consultant)(-workspace-v1)?$/.exec(agentType);
+		const member = /^([a-z]+)-[1-9][0-9]*-([a-f0-9]{6})$/.exec(name);
+		if (!nativeRole || !member || member[1] !== nativeRole[1] || member[2] !== challenge.slice(0, 6) ||
+			Boolean(nativeRole[2]) !== Boolean(workspaceManifest))
+			throw Error("Vsemu verified mailbox requires its exact standard native role");
+	}
 	const workspaceTools = workspaceManifest
 		? [
 				"mcp__jam_workspace__workspace_list",
@@ -1298,8 +1331,9 @@ async function executeNativeJob({
 		error = true;
 	});
 	const closed = new Promise<void>((done) => child.once("close", () => done()));
+	let stopped = false;
 	const query: ReceiptQuery = { config, cwd, session, name, challenge, expected, agentType,
-		...(browserLease ? {verifiedSend:"browser"} : vsemuWorkspaceMailbox ? {verifiedSend:"vsemu-workspace"} : {}) };
+		...(browserLease ? {verifiedSend:"browser"} : vsemuProviderMailbox ? {verifiedSend:"vsemu-provider"} : {}) };
 	try {
 		// A UI implementation or a substantial synthesis can exceed the short checksum probe.
 		const timeout = Number(process.env.JAM_NATIVE_STAGE_TIMEOUT_MINUTES ?? 15);
@@ -1408,10 +1442,12 @@ async function executeNativeJob({
 				throw new Error(
 					"Native lead ownership conflict; the previous writer may still be active",
 				);
-			if (error || child.exitCode !== null || child.signalCode !== null)
-				throw new Error(
-					"Native teammate runtime exited before verified receipt",
-				);
+			if (error || child.exitCode !== null || child.signalCode !== null) {
+				if (vsemuProviderMailbox && !workspaceManifest &&
+					(error || child.signalCode !== null || child.exitCode !== 0))
+					throw Error("Native teammate exited unsuccessfully; preserve the original dispatch");
+				throw Error("Native teammate runtime exited before verified receipt");
+			}
 			const receipt = await mailboxReceipt(query);
 			if (receipt) {
 				if (await nativeDispatchRefused(query, startedAt))
@@ -1426,6 +1462,16 @@ async function executeNativeJob({
 					if (!nativeVsemuBrowserTools(blocks,browserLease))
 						throw Error("The original Vsemu Integrator transcript lacks successful scoped browser tools");
 				}
+				if (vsemuProviderMailbox && !workspaceManifest && !browserLease) {
+					if (error || !child.kill("SIGTERM"))
+						throw Error("Native teammate exited before receipt reconciliation");
+					stopped = true;
+					await closed;
+					if (error || (child.signalCode && child.signalCode !== "SIGTERM") ||
+						(child.exitCode !== null && ![0, 143].includes(child.exitCode)))
+						throw Error("Native teammate exited unsuccessfully during receipt reconciliation");
+					return await confirmClosedVsemuReceipt(query, receipt, startedAt, signal, Date.now());
+				}
 				return receipt;
 			}
 			if (Date.now() >= nextStatusCheck) {
@@ -1439,7 +1485,7 @@ async function executeNativeJob({
 		}
 		throw new Error("Native teammate receipt timed out");
 	} finally {
-		child.kill("SIGTERM");
+		if (!stopped) child.kill("SIGTERM");
 		await closed;
 	}
 }

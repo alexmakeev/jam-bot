@@ -120,17 +120,17 @@ export function scopedIntegratorBrowser(role:StageRole, manifest:string|undefine
 	return validateVsemuBrowserLease(binding.lease,binding.revision,binding.artifact);
 }
 
-export function enrolledVsemuMailbox(topic: Topic, workspaceManifest?: string): RoleStage["vsemuMailbox"] {
-	return workspaceManifest && usesVsemuValidation(topic)
+export function enrolledVsemuMailbox(topic: Topic): RoleStage["vsemuMailbox"] {
+	return usesVsemuValidation(topic)
 		? {repository:topic.repository,repoId:topic.repoId}
 		: undefined;
 }
 
-export function scopedVsemuWorkspaceMailbox(job: Pick<RoleStage,"role"|"workspaceManifest"|"vsemuMailbox"|"structured"|"nativeVerdict">) {
+export function scopedVsemuProviderMailbox(job: Pick<RoleStage,"role"|"vsemuMailbox"|"structured"|"nativeVerdict">) {
 	if (!job.vsemuMailbox) return;
 	if (job.vsemuMailbox.repository!=="alexmakeev/vsemu-ru" || job.vsemuMailbox.repoId!==vsemuRepositoryId ||
-		!Object.hasOwn(responsibilities,job.role) || !job.workspaceManifest || job.structured || job.nativeVerdict)
-		throw Error("Invalid Vsemu native workspace mailbox scope");
+		!Object.hasOwn(responsibilities,job.role) || job.structured || job.nativeVerdict)
+		throw Error("Invalid Vsemu native provider mailbox scope");
 	return true as const;
 }
 
@@ -140,7 +140,7 @@ export async function runRoleStage(
 ): Promise<RoleReceipt> {
 	const {role,state,cwd,session,issue,signal,vsemuBrowser,effort}=job;
 	let {input,workspaceManifest}=job;
-	const vsemuWorkspaceMailbox=scopedVsemuWorkspaceMailbox(job);
+	const vsemuProviderMailbox=scopedVsemuProviderMailbox(job);
 	if (
 		!Object.hasOwn(responsibilities, role) ||
 		!Number.isSafeInteger(issue) ||
@@ -211,7 +211,7 @@ export async function runRoleStage(
 			workspaceManifest,
 			workspacePin,
 			browserLease,
-			vsemuWorkspaceMailbox,
+			vsemuProviderMailbox,
 			effort,
 			...(workspaceManifest ? { session: challenge } : {}),
 		}),
