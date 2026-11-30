@@ -1,4 +1,4 @@
-import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { collectVsemuDevAssets, confirmedVsemuArtifact, verifyVsemuArtifact, VsemuDevProofFailure } from "./vsemu-validation.mjs";
 import { devAssetRelease, devReleasePath, retainedAssetsName } from "./vsemu-dev-server.mjs";
@@ -7,6 +7,16 @@ async function ownedDirectory(path,uid=process.getuid?.()) {
   const info = await lstat(path);
   if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o022) || await realpath(path) !== path)
     throw Error("Unsafe Vsemu Dev directory");
+  return info;
+}
+
+async function publicDirectory(path) {
+  const created = await mkdir(path,{mode:0o755}).then(()=>true,error=>{
+    if (error.code!=="EEXIST") throw error;
+    return false;
+  });
+  const info = await ownedDirectory(path);
+  if (created) await chmod(path,0o755);
   return info;
 }
 
@@ -31,8 +41,8 @@ async function retainAssets(directory,target,files,{preflight=false,verifyOnly=f
   }
   if (!inventories.size) return;
   const retained = join(directory,retainedAssetsName);
-  if (!verifyOnly) await mkdir(retained,{mode:0o755,recursive:true});
-  await ownedDirectory(retained);
+  if (!verifyOnly) await publicDirectory(retained);
+  else await ownedDirectory(retained);
   const current = await readdir(retained);
   const additions = [...inventories.keys()].filter(release=>!current.includes(release+".json"));
   if (current.length+additions.length>256) throw Error("Vsemu Dev retained release index limit exceeded");
@@ -52,8 +62,10 @@ async function retainAssets(directory,target,files,{preflight=false,verifyOnly=f
     if (preflight) continue;
     const staged = await mkdtemp(join(retained,".record-"));
     try {
-      await writeFile(join(staged,"manifest.json"),JSON.stringify({version:1,target,files}),{mode:0o644,flag:"wx"});
-      await rename(join(staged,"manifest.json"),name);
+      const record=join(staged,"manifest.json");
+      await writeFile(record,JSON.stringify({version:1,target,files}),{mode:0o600,flag:"wx"});
+      await chmod(record,0o644);
+      await rename(record,name);
     } finally { await rm(staged,{recursive:true,force:true}); }
   }
 }
@@ -81,8 +93,7 @@ export async function activateVsemuDev({directory,artifactRoot,devOwnerUid=proce
   await confirmedVsemuArtifact({vsemuArtifactRoot:artifactRoot},sha,artifact);
   const dev = await ownedDirectory(directory,devOwnerUid);
   const releases = join(directory,"releases");
-  await mkdir(releases,{mode:0o755,recursive:true});
-  if ((await ownedDirectory(releases)).dev !== dev.dev)
+  if ((await publicDirectory(releases)).dev !== dev.dev)
     throw Error("Vsemu Dev releases must share the pointer filesystem");
   const name = "jam-"+sha+"-"+artifact.digest.slice(0,16);
   const destination = join(releases,name);
@@ -108,8 +119,12 @@ export async function activateVsemuDev({directory,artifactRoot,devOwnerUid=proce
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       await cp(join(artifactRoot,sha),staged,{recursive:true,errorOnExist:true,force:false});
+      await ownedDirectory(staged);
+      if ((await readdir(staged)).sort().join(",")!=="dist,manifest.json")
+        throw Error("Unexpected files in the Vsemu Dev release envelope");
       const copied = await verifyVsemuArtifact(staged,sha,artifact.tree);
       if (copied.digest !== artifact.digest) throw Error("Copied Vsemu Dev candidate changed");
+      await chmod(staged,0o711);
       await rename(staged,destination);
     }
     await ownedDirectory(destination);

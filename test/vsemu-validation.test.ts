@@ -215,3 +215,61 @@ test("native browser neutral qualification rejects public or credential-bearing 
 		"http://user:token@127.0.0.1:28931/mcp","http://127.0.0.1:28931/mcp?key=secret"])
 		assert.throws(()=>vsemuPrivateBrowserUrl(url,true),/private Vsemu browser route/);
 });
+
+test("the root publisher under umask 077 gives the nonroot Dev reader only verified public artifacts", {
+	skip:process.platform!=="linux" || process.getuid?.()!==0,
+}, async t=>{
+	const {root,host}=await fixture(t);
+	await chmod(root,0o711);
+	const {activateVsemuDev}=await import(pathToFileURL(join(host,"vsemu-dev-activation.mjs")).href);
+	const {parseVsemuArtifact}=await import(pathToFileURL(join(host,"vsemu-validation.mjs")).href);
+	const artifactRoot=join(root,"artifacts");
+	const directory=join(root,"dev");
+	const publicReader=join(root,"dev-server.mjs");
+	await writeFile(publicReader,await readFile(join(host,"vsemu-dev-server.mjs")));
+	await chmod(publicReader,0o644);
+	const umask=process.umask(0o077);
+	try {
+		await mkdir(directory,{mode:0o700});
+		await chmod(directory,0o755);
+		const prepare=async (revision:string, slug:string) => {
+			const draft="assets/releases/2026-12-01_02-42-47-"+slug.repeat(20)+"/catalog.js";
+			const rows=Object.entries({"index.html":"<html>"+slug+"</html>","sw.js":"worker "+slug,[draft]:"catalog "+slug,[draft.replace("catalog.js","catalog.css")]:"style "+slug});
+			const {manifest,entries}=parseVsemuArtifact(rows.map(([path,data])=>JSON.stringify([path,Buffer.from(data).toString("base64")])).join("\n"),revision,tree);
+			const source=join(artifactRoot,revision);
+			for(const [path,bytes] of entries) {
+				const f=join(source,"dist",path);
+				await mkdir(dirname(f),{recursive:true});
+				await writeFile(f,bytes);
+				await chmod(f,0o644);
+				for(let parent=dirname(f);parent!==source;parent=dirname(parent)) await chmod(parent,0o755);
+			}
+			await writeFile(join(source,"manifest.json"),JSON.stringify(manifest));
+			return {publication:{sha:revision,artifact:{digest:manifest.digest,tree}},draft,source};
+		};
+		const a=await prepare(sha,"a");
+		const b=await prepare(base,"b");
+		const activate=({publication}:typeof a)=>activateVsemuDev({directory,artifactRoot,publication,readPublished:async()=>publication});
+		await activate(a);
+		const prior=await readlink(join(directory,"current"));
+		await activate(b);
+		assert.equal(await readlink(join(directory,"previous")),prior);
+		assert.equal((await stat(a.source)).mode&0o777,0o700);
+		assert.equal((await stat(b.source)).mode&0o777,0o700);
+		assert.equal(process.umask(),0o077);
+		const input=`import {readVsemuDevRequest} from ${JSON.stringify(pathToFileURL(publicReader).href)};
+const rows=[];
+for(const route of ${JSON.stringify(["/","/sw.js","/"+b.draft,"/"+a.draft])}) {
+  const reply=await readVsemuDevRequest(${JSON.stringify(directory)},route);
+  rows.push([reply.data.toString(),reply.cacheControl]);
+}
+try { await readVsemuDevRequest(${JSON.stringify(directory)},"/manifest.json"); process.exitCode=2; } catch {}
+console.log(JSON.stringify({uid:process.getuid(),rows}));`;
+		const result=spawnSync(process.execPath,["--input-type=module","-e",input],{uid:1000,gid:1000,encoding:"utf8"});
+		assert.equal(result.status,0,result.stderr);
+		assert.deepEqual(JSON.parse(result.stdout),{uid:1000,rows:[
+			["<html>b</html>","no-cache"],["worker b","no-cache"],
+			["catalog b","public, max-age=31536000, immutable"],["catalog a","public, max-age=31536000, immutable"],
+		]});
+	} finally {process.umask(umask);}
+});
