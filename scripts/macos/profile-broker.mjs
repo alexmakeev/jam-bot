@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import {readProjectSource} from './runtime/project-values-reader.js';
 import {prepareIntegrationPr,verifyIntegrationPr,confirmIntegrationPublication} from './integration-pr.mjs';
 import {fetchValidationBase,overlayRedTests,verifyCandidateScope} from './git-scope.mjs';
-// Local dev publisher for explicitly selected repositories. The service only exchanges Git bundles.
+// Local development publisher for explicitly selected repositories. The service only exchanges Git bundles.
 import {consultAll,selectedConsultants,consultantProfiles} from './consultants.mjs';
 import {consultantWorkspace} from './consultant-workspace.mjs';
 import {recoverValidation} from './validation-recovery.mjs';
@@ -71,6 +71,8 @@ for (const project of Object.values(projects)) {
 const scopedTransport = scopedPublisher
   ? await (await import('../ci-onboarding/publisher-transport.mjs')).openCiPublisher(scopedPublisher)
   : undefined;
+const targetBranch = scopedTransport?.targetBranch ?? 'dev';
+const targetRef = 'refs/heads/' + targetBranch;
 const ownRepository = 'alexmakeev/jam-bot';
 const ownProject = projects[ownRepository];
 const transitionPath = ownProject?.ownPilotTransitionFile;
@@ -193,7 +195,7 @@ async function execute(dir) {
   if(req.action==='publication-status'){
     if(!sha(req.sha))throw Error('Invalid publication revision');
     await authorizedFiles(req);
-    await confirmIntegrationPublication(req.repo,req.sha,prApi);
+    await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
     return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
   }
   if(req.action==='consult'){
@@ -234,25 +236,26 @@ async function execute(dir) {
   try {
     await git(temp,['init','--bare','-q']);
     await git(temp,['remote','add','origin',url]);
-    const remote=await git(temp,['ls-remote','origin','refs/heads/dev']);
-    const dev=remote.split(/\s+/)[0] || '';
-    if((cohort || projects[req.repo].controlledIssue!==undefined) && !sha(dev))throw Error('Own-repository pilot requires an existing dev ref');
+    const remote=await git(temp,['ls-remote','origin',targetRef]);
+    const targetHead=remote.split(/\s+/)[0] || '';
+    if((scopedTransport || projects[req.repo].controlledIssue!==undefined) && !sha(targetHead))throw Error('Publisher requires an existing '+targetBranch+' ref');
     if (req.action==='seed') {
-      const source=dev?'dev':(await gh('repos/'+req.repo)).default_branch;
+      const source=targetHead?targetBranch:(await gh('repos/'+req.repo)).default_branch;
       await git(temp,['fetch','--no-tags','origin','refs/heads/'+source+':refs/heads/seed']);
       const bundle=join(temp,'seed.bundle');
       await git(temp,['bundle','create',bundle,'refs/heads/seed']);
       await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
-      return {sha:await git(temp,['rev-parse','refs/heads/seed']),dev};
+      // The exchange's legacy dev field carries the target head used as the lease.
+      return {sha:await git(temp,['rev-parse','refs/heads/seed']),dev:targetHead};
     }
     if (!['test-red','test-head','test','publish'].includes(req.action) || !sha(req.sha) || !sha(req.base) || !(req.expected===''||sha(req.expected))) throw Error('Invalid candidate');
     const files=await authorizedFiles(req);
-    if(req.action==='publish' && dev===req.sha) {
-      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi});
-      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi);
-      return {sha:dev,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
+    if(req.action==='publish' && targetHead===req.sha) {
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi,targetBranch});
+      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi,{targetBranch});
+      return {sha:targetHead,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
     }
-    await fetchValidationBase(args=>git(temp,args),req,dev,async()=>(await gh('repos/'+req.repo)).default_branch);
+    await fetchValidationBase(args=>git(temp,args),req,targetHead,async()=>(await gh('repos/'+req.repo)).default_branch,targetBranch);
     const bundle=join(dir,'candidate.bundle'); await regular(bundle,32*1024*1024);
     await git(temp,['fetch','--no-tags',bundle,'refs/heads/export:refs/heads/candidate']);
     if(await git(temp,['rev-parse','refs/heads/candidate'])!==req.sha)throw Error('Candidate object mismatch');
@@ -270,10 +273,10 @@ async function execute(dir) {
         await queueSandbox(projects[req.repo],req);
       }
       if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
-      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi});
-      await git(temp,['push','--force-with-lease=refs/heads/dev:'+req.expected,'origin',req.sha+':refs/heads/dev']);
-      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi);
-      if(!(await git(temp,['ls-remote','origin','refs/heads/dev'])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi,targetBranch});
+      await git(temp,['push','--force-with-lease='+targetRef+':'+req.expected,'origin',req.sha+':'+targetRef]);
+      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi,{targetBranch});
+      if(!(await git(temp,['ls-remote','origin',targetRef])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
     }
     const report=log.length<=32000?log:log.slice(0,4000)+'\n[Middle omitted; full report retained by the host]\n'+log.slice(-28000);
     return {sha:req.sha,tests,log:report,awaitDeployment:req.action==='publish' && requiresLiveAcceptance(req)};
@@ -316,11 +319,11 @@ async function recoverClaim(dir,id){
   }
   if(req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)){
     if (cohort || ciPublisher) await authorizedFiles(req);
-    const current=await gh('repos/'+req.repo+'/git/ref/heads/dev');
+    const current=await gh('repos/'+req.repo+'/git/ref/heads/'+targetBranch);
     if(current.object?.sha===req.sha){
-      const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base=dev&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
+      const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base='+targetBranch+'&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
       if(prs.length!==1)return storeUncertain(dir);
-      await verifyIntegrationPr(req.repo,prs[0].number,req.sha,prApi);
+      await verifyIntegrationPr(req.repo,prs[0].number,req.sha,prApi,{targetBranch});
       await writeFile(staged,JSON.stringify({ok:true,value:{sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)}}),{mode:0o600,flag:'wx'});
       await rename(staged,join(dir,'answer.json'));return;
     }

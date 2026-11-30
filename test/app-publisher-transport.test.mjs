@@ -138,3 +138,114 @@ test("scoped Git reports only the operation and a fixed failure classification",
 		assert.equal(remoteCalls - before, 1);
 	}
 });
+
+for (const targetBranch of ["dev", "main"]) {
+	test("App publisher confines preflight, Git, PRs and recovery to " + targetBranch, async t => {
+		const f = await fixture(t);
+		const endpoint = "repos/" + repo;
+		const targetRef = "refs/heads/" + targetBranch;
+		const other = targetBranch === "main" ? "dev" : "main";
+		const head = "b".repeat(40);
+		const integration = "jam/integration-" + head;
+		const pullQuery = (branch, state, owner = "owner") =>
+			endpoint + "/pulls?state=" + state + "&base=" + branch + "&head=" + encodeURIComponent(owner + ":" + integration);
+		const apiCalls = [], commands = [];
+		let stale = false, diverged = false;
+		const {api, git} = await openCiPublisher({
+			scope: {repo, repoId: 40, actorId: 30}, home: f.root, appCredential: f.appCredential, targetBranch,
+		}, {
+			...f,
+			request: async (url, options) => {
+				const path = url.slice("https://api.github.com/".length);
+				apiCalls.push([path, options.method, options.body && JSON.parse(options.body)]);
+				if (path === endpoint) return Response.json({id: 40, owner: {id: 30}, full_name: repo, private: true});
+				if (path === endpoint + "/git/ref/heads/" + targetBranch)
+					return Response.json({ref: targetRef, object: {sha: rev}});
+				if (path === endpoint + "/pulls" && options.method === "POST")
+					return new Response(null, {status: 503});
+				return Response.json([]);
+			},
+			execute: async (_, args) => {
+				const command = args.slice(args.lastIndexOf("-c") + 2);
+				commands.push(command);
+				if (command[0] === "remote") return {stdout: "https://github.com/" + repo + ".git"};
+				if (command[0] === "merge-base" && diverged) throw Error("fixture diverged");
+				if (command[0] === "push" && stale)
+					throw Object.assign(Error("fixture stale"), {code: 1, stderr: "[rejected] (stale info)"});
+				return {stdout: "ok"};
+			},
+		});
+		assert.deepEqual(apiCalls.map(([path]) => path), [endpoint + "/git/ref/heads/" + targetBranch, endpoint]);
+		await assert.rejects(api(endpoint + "/git/ref/heads/" + other), /outside/);
+		await assert.rejects(api(pullQuery(other, "closed")), /outside/);
+		await assert.rejects(api(pullQuery(targetBranch, "all", "other")), /outside/);
+		await assert.rejects(api(endpoint + "/pulls", "POST", {base: other, head: integration}), /outside/);
+		await assert.rejects(api(endpoint + "/pulls", "POST", {base: targetBranch, head: "owner:" + integration}), /outside/);
+		await assert.rejects(api(endpoint + "/pulls", "POST", {base: targetBranch, head: integration, head_repo: "other"}), /outside/);
+		await assert.rejects(git(f.root, ["ls-remote", "origin", "refs/heads/" + other]), /outside/);
+		await assert.rejects(git(f.root, ["fetch", "--no-tags", "origin", "refs/heads/" + other + ":refs/heads/seed"]), /outside/);
+		await assert.rejects(git(f.root, ["push", "--force-with-lease=refs/heads/" + other + ":" + rev, "origin", head + ":" + targetRef]), /outside/);
+		await assert.rejects(git(f.root, ["push", "--force-with-lease=" + targetRef + ":", "origin", head + ":" + targetRef]), /outside/);
+		assert.equal(apiCalls.length, 2);
+		assert.equal(commands.length, 0);
+		assert.equal(f.mints(), 1);
+
+		await git(f.root, ["ls-remote", "origin", targetRef]);
+		for (const destination of ["seed", "base"]) {
+			await git(f.root, ["fetch", "--no-tags", "origin", targetRef + ":refs/heads/" + destination]);
+			assert.equal(commands.at(-1).at(-1), targetRef + ":refs/heads/" + destination);
+		}
+		await git(f.root, ["push", "--force-with-lease=refs/heads/" + integration + ":", "origin", head + ":refs/heads/" + integration]);
+		const push = ["push", "--force-with-lease=" + targetRef + ":" + rev, "origin", head + ":" + targetRef];
+		diverged = true;
+		await assert.rejects(git(f.root, push), /not a fast-forward/);
+		assert.deepEqual(commands.at(-1), ["merge-base", "--is-ancestor", rev, head]);
+		diverged = false;
+		stale = true;
+		await assert.rejects(git(f.root, push), new RegExp("update " + targetBranch + " failed \\(stale lease"));
+		assert.deepEqual(commands.at(-1), push);
+		assert.equal(commands.filter(([operation, lease]) => operation === "push" && lease === push[1]).length, 1);
+
+		const body = {base: targetBranch, head: integration, title: "Fixture", body: "Fixture"};
+		await api(pullQuery(targetBranch, "all"));
+		await assert.rejects(api(endpoint + "/pulls", "POST", body), /outcome is uncertain/);
+		await api(pullQuery(targetBranch, "closed"));
+		await api(endpoint + "/pulls/7");
+		assert.deepEqual(apiCalls.slice(-4), [
+			[pullQuery(targetBranch, "all"), "GET", undefined],
+			[endpoint + "/pulls", "POST", body],
+			[pullQuery(targetBranch, "closed"), "GET", undefined],
+			[endpoint + "/pulls/7", "GET", undefined],
+		]);
+	});
+}
+
+test("explicit main requires an App and an exact private repository and ref", async t => {
+	const f = await fixture(t);
+	const scope = {repo, repoId: 40, actorId: 30};
+	const unexpected = () => assert.fail("Target must be rejected before reading credentials or GitHub");
+	for (const targetBranch of ["main", "preview", null, ["dev"]]) {
+		await assert.rejects(openCiPublisher({
+			scope, home: f.root, ghPath: "/usr/local/bin/gh", targetBranch,
+		}, {request: unexpected}), /Invalid scoped publisher configuration/);
+	}
+	for (const targetBranch of ["preview", "refs/heads/main", null, ["main"]]) {
+		await assert.rejects(openCiPublisher({
+			scope, home: f.root, appCredential: f.appCredential, targetBranch,
+		}, {requestIssuer: unexpected, request: unexpected}), /Invalid scoped publisher configuration/);
+	}
+	const repository = {id: 40, owner: {id: 30}, full_name: repo, private: true};
+	const ref = {ref: "refs/heads/main", object: {sha: rev}};
+	for (const [repoReply, refReply] of [
+		[{...repository, private: false}, ref],
+		[{...repository, full_name: "owner/other"}, ref],
+		[{...repository, id: 41}, ref],
+		[{...repository, owner: {id: 31}}, ref],
+		[repository, {...ref, ref: "refs/heads/dev"}],
+		[repository, {...ref, object: {}}],
+	]) {
+		await assert.rejects(openCiPublisher({scope, home: f.root, appCredential: f.appCredential, targetBranch: "main"}, {
+			...f, request: async url => Response.json(url.endsWith("/git/ref/heads/main") ? refReply : repoReply),
+		}), /repository or current main could not be verified/);
+	}
+});

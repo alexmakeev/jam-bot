@@ -1,7 +1,7 @@
-export async function fetchValidationBase(git, {action,base,expected}, dev, defaultBranch) {
+export async function fetchValidationBase(git, {action,base,expected}, targetHead, defaultBranch, targetBranch='dev') {
   const worker = action === 'test-head' || action === 'test-red';
-  if (!worker && dev !== expected) throw Error('Remote dev changed during validation');
-  const baseRef = dev ? 'dev' : await defaultBranch();
+  if (!worker && targetHead !== expected) throw Error('Remote '+targetBranch+' changed during validation');
+  const baseRef = targetHead ? targetBranch : await defaultBranch();
   await git(['fetch','--no-tags','origin','refs/heads/'+baseRef+':refs/heads/base']);
   if (worker) await git(['merge-base','--is-ancestor',base,'refs/heads/base']);
   else if (await git(['rev-parse','refs/heads/base']) !== base) throw Error('Candidate base is stale');
@@ -18,7 +18,7 @@ export async function overlayRedTests(git, worktreeGit, revision) {
   await worktreeGit(['checkout',revision,'--',...testFiles]);
 }
 
-// Only the exact dev-anchored integration spine can inherit changes from earlier members.
+// Only the exact base-anchored integration spine can inherit changes from earlier members.
 function integrationSpine(parents, base, candidate) {
   const spine = new Set();
   let revision = candidate;

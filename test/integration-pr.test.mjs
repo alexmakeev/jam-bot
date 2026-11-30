@@ -145,3 +145,47 @@ test("publication recovery verifies the exact merged PR after dev advances", asy
 		/reconciliation/,
 	);
 });
+
+test("main integration creates the immutable PR and recovers it using only main reads", async () => {
+	const repo = "o/r";
+	const path = "repos/" + repo;
+	const branch = "jam/integration-" + revision;
+	const expected = "b".repeat(40);
+	const head = "c".repeat(40);
+	const mainRecord = { ...record, base: {ref: "main", repo: {full_name: repo}} };
+	const headQuery = "&base=main&head=" + encodeURIComponent("o:" + branch);
+	const events = [];
+	const git = async args => {
+		events.push(args);
+		return "";
+	};
+	const api = async (route, method, body) => {
+		events.push([route, method, body]);
+		if (route === path + "/pulls?state=all" + headQuery) return [];
+		if (route === path + "/pulls" && method === "POST") return mainRecord;
+		if (route === path + "/git/ref/heads/main") return {object: {sha: head}};
+		if (route === path + "/compare/" + revision + "..." + head)
+			return {status: "ahead", merge_base_commit: {sha: revision}};
+		if (route === path + "/pulls?state=closed" + headQuery) return [{number: 7}];
+		if (route === path + "/pulls/7") return {...mainRecord, merged: true};
+		assert.fail("Unexpected endpoint: " + route);
+	};
+	const targetBranch = "main";
+	assert.equal((await prepareIntegrationPr({repo, revision, expected, cards: [{issue: 1}], git, api, targetBranch})).number, 7);
+	assert.deepEqual(events.slice(0, 2), [
+		["ls-remote", "origin", "refs/heads/" + branch],
+		["push", "--force-with-lease=refs/heads/" + branch + ":", "origin", revision + ":refs/heads/" + branch],
+	]);
+	assert.equal(events[3][2].base, "main");
+	assert.equal(events[3][2].head, branch);
+	events.length = 0;
+	assert.equal((await confirmIntegrationPublication(repo, revision, api, {targetBranch})).number, 7);
+	assert.deepEqual(events.map(([route, method]) => [route, method]), [
+		[path + "/git/ref/heads/main", undefined],
+		[path + "/compare/" + revision + "..." + head, undefined],
+		[path + "/pulls?state=closed" + headQuery, undefined],
+		[path + "/pulls/7", undefined],
+	]);
+	await assert.rejects(verifyIntegrationPr(repo, 7, revision,
+		async () => ({...record, merged: true}), {targetBranch}), /reconciliation/);
+});
