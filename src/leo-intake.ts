@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import type { Intake, Lead, Receipt } from "./intake-journal.js";
+import { ciClaudeEnvironment } from "./ci-claude-environment.js";
 import { nativeLeadBusyCode, nativeLeadCommand } from "./native-lead.js";
 
 import {matchesManagerRotationDecision,type ManagerRotationTurn,type ManagerRotationDecision} from './manager-rotation.js';
@@ -88,11 +89,12 @@ async function requestLeoResponse<T>(turn:LeoInput,lead:Lead,cwd:string,signal:A
     '--settings','{"disableAllHooks":true,"switchModelsOnFlag":false}','--system-prompt',instruction,
     lead.established?'--resume':'--session-id',lead.id];
   signal.throwIfAborted();
+  const ciEnvironment = ciClaudeEnvironment(process.env);
   const proxy = process.env.JAM_LEO_PROVIDER_PROXY;
   if (proxy && !/^http:\/\/10\.(?:[0-9]{1,3}\.){2}[0-9]{1,3}:3130$/.test(proxy))
     throw Error("Invalid private LEO provider proxy address");
   const child=spawn('flock',await nativeLeadCommand(dirname(cwd),'claude',args),
-    {cwd,env:{PATH:process.env.PATH,HOME:process.env.HOME,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:"1",
+    {cwd,env:ciEnvironment??{PATH:process.env.PATH,HOME:process.env.HOME,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:"1",
       ENABLE_CLAUDEAI_MCP_SERVERS:"false", ...(proxy ? {HTTP_PROXY:proxy,HTTPS_PROXY:proxy} : {})},
       stdio:['pipe','pipe','ignore'],signal:AbortSignal.any([signal,AbortSignal.timeout(120000)])});
   let output='';
@@ -184,7 +186,7 @@ export async function notifyLeo(
 	const child = spawn(
 		"flock",
 		await nativeLeadCommand(dirname(cwd), "claude", args),
-		{ cwd, stdio: ["pipe", "pipe", "ignore"] },
+		{ cwd, env: ciClaudeEnvironment(process.env), stdio: ["pipe", "pipe", "ignore"] },
 	);
 	let result = "";
 	let error: string | undefined;

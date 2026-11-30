@@ -1,3 +1,4 @@
+import { ciClaudeEnvironment } from "./ci-claude-environment.js";
 import { readStructuredTestAdmission, testAdmissionOwns, verifyStructuredTestJournal } from "./structured-test-admission.js";
 import { inspectProject, inspectSelectedCiInstallation } from "./github-app.js";
 import { RoleStageFailure } from "./role-failure.js";
@@ -759,6 +760,7 @@ async function main() {
 	const testAdmission = testFile ? await readStructuredTestAdmission(testFile, serverIdentity(state)) : undefined;
 	const retired = retiredRepositoryIds(process.env);
 	const ciScope = testAdmission?.scope;
+	if (ciScope) ciClaudeEnvironment(process.env);
 	if (ciScope) await inspectSelectedCiInstallation(ciScope);
 	const topicEnvironment = ciScope ? {
 		...process.env, JAM_REPOSITORY: ciScope.repository.full_name,
