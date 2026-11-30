@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import {
 	exactNativeTerminalSubmission,
 	nativeFollowupReceipt,
+	mailboxReceipt,
 	nativeMailboxBodies,
 	nativeTerminalPasteDisplayed,
 	nativeTerminalPasteEnabled,
@@ -32,6 +33,55 @@ test("actual native coalesced framing permits the fixed harness notice only", as
 	assert.deepEqual(nativeMailboxBodies(wire,"other-manager"),[]);
 	assert.deepEqual(nativeMailboxBodies(wire+"\nadditional content",participant),[]);
 	assert.deepEqual(nativeMailboxBodies(wire.replace("\nexact challenge\n","\nnot the original challenge\n"),participant),["not the original challenge","idle preview"]);
+});
+
+test("browser mailbox requires the original successful send in one exact machine-generated lead copy",async t=>{
+	const config=await mkdtemp(join(tmpdir(),"jam-browser-mailbox-"));
+	t.after(()=>rm(config,{recursive:true,force:true}));
+	const cwd="/fixture/lead", session="native-session", name="integrator-41-fixture";
+	const challenge="exact-challenge", agentType="jam-integrator-workspace-v1", handle="original-member";
+	const base={sessionId:session,cwd};
+	const prefix=join(config,"projects","-fixture-lead",session);
+	const subagent=join(prefix,"subagents","agent-"+handle);
+	await mkdir(join(prefix,"subagents"),{recursive:true});
+	await writeFile(subagent+".meta.json",JSON.stringify({
+		name,teamName:"session-"+session.slice(0,8),taskKind:"in_process_teammate",
+		customAgentType:agentType,spawnedAgentType:agentType,
+	}));
+	const body=challenge+"\nPASS\nBrowser proof: "+"a".repeat(64);
+	const message='Another Claude session sent a message:\n<agent-message from="'+name+'">\n'+body+'\n</agent-message>';
+	const row=(type:string,content:unknown,fields={})=>({...base,...fields,type,message:{content}});
+	const spawn=row("assistant",[{type:"tool_use",id:"spawn",name:"Agent",
+		input:{name,subagent_type:agentType,prompt:"Check "+challenge}}]);
+	const spawnResult=row("user",[{type:"tool_result",tool_use_id:"spawn",content:"agent_id: "+handle}]);
+	const send=row("assistant",[{type:"tool_use",id:"only-send",name:"SendMessage",input:{to:"main",message:body}}],{agentId:handle});
+	const sent=(success:boolean,actor=handle)=>row("user",[{type:"tool_result",tool_use_id:"only-send",
+		is_error:!success,content:JSON.stringify({success})}],{agentId:actor});
+	const copy=(value=message,fields:Record<string,unknown>={isMeta:true})=>row("user",value,fields);
+	const write=(path:string,rows:unknown[])=>writeFile(path,rows.map(value=>JSON.stringify(value)).join("\n")+"\n");
+	const leads=(...copies:unknown[])=>write(prefix+".jsonl",[spawn,spawn,spawnResult,...copies]);
+	const workers=(...ack:unknown[])=>write(subagent+".jsonl",[send,send,...ack]);
+	const inspect=()=>mailboxReceipt({config,cwd,session,name,agentType,challenge,verifiedSend:"browser"});
+
+	await workers(sent(true));
+	await leads(copy());
+	assert.equal((await inspect())?.output,body.slice(challenge.length+1));
+	for (const forged of [
+		copy(message,{isMeta:false}),copy(message,{isMeta:true,cwd:"/other"}),
+		copy(message,{isMeta:true,agentId:"other"}),copy(message,{isMeta:true,sessionId:"stale"}),
+		copy(message.replace(name,"other-actor")),copy(message.replace("PASS","FAIL")),
+		copy(message+"\n\n"+"x".repeat(639)),copy(body),
+	]) {
+		await leads(forged);
+		assert.equal(await inspect(),undefined);
+	}
+	await leads(copy(),copy());
+	await assert.rejects(inspect(),/Ambiguous native browser mailbox delivery/);
+	await leads(copy());
+	await workers(sent(false));
+	await assert.rejects(inspect(),/did not succeed/);
+	await workers(sent(true,"wrong-handle"));
+	assert.equal(await inspect(),undefined);
 });
 
 test("terminal submission waits for active bracketed paste and evidence of the staged buffer", () => {
