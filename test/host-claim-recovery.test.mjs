@@ -1,50 +1,33 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 
 async function fixture(t) {
 	const dir = await mkdtemp(join(tmpdir(), "jam-host-resume-"));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const installed = join(dir, "host"),
 		exchange = join(dir, "exchange");
-	await mkdir(installed);
+	const compiled = join(dir, "compiled");
 	await mkdir(exchange);
-	for (const file of [
-		"validation-recovery.mjs",
-		"unit-reporter.mjs",
-		"profile-broker.mjs",
-		"integration-pr.mjs",
-		"git-scope.mjs",
-		"profile-recipes.mjs",
-		"static-quality.mjs",
-		"calculator-deployment.mjs",
-		"consultant-workspace.mjs",
-		"consultants.mjs",
-		"linux-adviser-runtime.mjs",
-		"ci-adviser-runtime.mjs",
-		"antigravity-consultant.mjs",
-	])
-		await cp(
-			new URL("../scripts/macos/" + file, import.meta.url),
-			join(installed, file),
-		);
-	// No new request is executed in this fixture. A second dispatch must fail the test.
-	await mkdir(join(installed, "runtime"));
+	await mkdir(compiled);
 	await writeFile(
-		join(installed, "runtime", "package.json"),
-		'{"type":"module"}',
-	);
-	await writeFile(
-		join(installed, "runtime", "project-values-reader.js"),
+		join(compiled, "project-values-reader.js"),
 		"export function readProjectSource(){throw Error('unexpected profile dispatch')}",
 	);
 	await writeFile(
-		join(installed, "runtime", "broker-approval.js"),
+		join(compiled, "broker-approval.js"),
 		"export function brokerFiles(){throw Error('unexpected new dispatch')}",
 	);
+	await writeFile(join(compiled, "profile-card.js"), "");
+	const source = fileURLToPath(new URL("..", import.meta.url));
+	execFileSync(process.execPath, [
+		join(source, "scripts/install-publisher-layout.mjs"), source, compiled,
+		installed, join(dir, "ci-onboarding"), "0600",
+	]);
 	return { dir, installed, exchange };
 }
 
@@ -83,7 +66,6 @@ test("restarted publisher commits a staged answer and preserves an uncertain adv
 test("Test publisher rejects a different enrollment and quarantines a claimed foreign-card result", {skip: process.platform !== "darwin"}, async (t) => {
 	const { dir, installed, exchange } = await fixture(t);
 	const transport = join(dir, "ci-onboarding");
-	await mkdir(transport);
 	await writeFile(join(transport, "publisher-transport.mjs"), `
 		export async function openCiPublisher() {
 			const unexpected = () => { throw Error("unexpected external request"); };

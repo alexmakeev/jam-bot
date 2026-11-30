@@ -97,6 +97,8 @@ For the Mac test recipe, install the local publisher for the single private deve
 scripts/macos/install-profile-broker.sh OWNER/REPOSITORY jam-bot-local-service:latest
 ```
 
+Before updating an existing publisher, let any claimed Git or adviser request finish, then unload the scan trigger with `launchctl bootout "gui/$(id -u)/local.jam-bot.profile-broker"`. Reconcile any interrupted publication before running the installer. The installer checks that the label is unloaded before replacing files and loads it on success.
+
 The publisher supplies a Git bundle for the current dev revision, falling back to the repository default branch when dev does not yet exist. Node tests in tracked `tests/**/*.test.{ts,js,mts,mjs,cts,cjs}` run inside a disposable offline Ubuntu container with a read-only checkout, limited CPU, memory and process count. The container receives no host credentials, Docker socket or writable source mount. This recipe requires Node's built-in test runner and permits TypeScript supported by the installed Node runtime. A project requiring another runner needs a corresponding profile.
 
 Set `JAM_DEFAULT_CLASS` for the primary repository or `defaultClass` on an additional topic. The default is `development`. Optional `Class:` and `Files:` lines at the start of a Task describe an override and specific writable paths. An explicitly selected class label also selects a profile. JAM-Bot sets one current status label. A development Task without explicit paths receives a plan and a request for a linked Task with the file scope.

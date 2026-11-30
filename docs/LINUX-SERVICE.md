@@ -18,7 +18,7 @@ node -p 'JSON.stringify({projects:{[process.env.PUBLISH_REPOSITORY]:{image:proce
 scripts/linux/install-service.sh /absolute/path/to/service.env "$PWD/publisher.json"
 ```
 
-The first installation can omit the catalog argument. No repository is authorized for publishing until the operator registers one. Reinstallation reloads Compose and preserves an unchanged running receiver and its existing publisher catalog if none is supplied. An explicit catalog replaces its contents. The receiver uses loopback port 19739 by default. Configure your existing HTTPS ingress to reach it and preserve the original Host and Authorization headers. See [management setup](MANAGEMENT.md) and [environment recipes](ENVIRONMENT-RUNNER.md).
+The first installation can omit the catalog argument. No repository is authorized for publishing until the operator registers one. To reinstall, stop the publisher timer with `systemctl --user stop jam-bot-publisher.timer` and wait for the current publisher scan to become inactive. If a scan was interrupted while publishing, reconcile the recorded request against the remote revision before upgrading. The installer checks both units before replacing the managed files and restarts the timer on success. Reinstallation reloads Compose and preserves an unchanged running receiver and its existing publisher catalog if none is supplied. An explicit catalog replaces its contents. The receiver uses loopback port 19739 by default. Configure your existing HTTPS ingress to reach it and preserve the original Host and Authorization headers. See [management setup](MANAGEMENT.md) and [environment recipes](ENVIRONMENT-RUNNER.md).
 
 ## Verify and operate
 

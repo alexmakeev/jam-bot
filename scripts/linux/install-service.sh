@@ -17,6 +17,14 @@ config=$(realpath "$1")
 publisher=${2:-}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 base="$HOME/.jam-bot/service"
+if [[ -e "$base/publisher/profile-broker.mjs" || -e "$base/publisher/config.json" ]]; then
+  for unit in jam-bot-publisher.timer jam-bot-publisher.service; do
+    if ! state=$(systemctl --user show --property=ActiveState --value "$unit") || [[ "$state" != inactive ]]; then
+      echo "Drain the publisher and stop its timer before upgrading; cannot confirm $unit is inactive." >&2
+      exit 1
+    fi
+  done
+fi
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 node_path=${JAM_HOST_NODE:-$(command -v node)}
 docker_path=$(command -v docker)
@@ -70,11 +78,7 @@ runtime=$("${compose[@]}" config --format json | "$node_path" -p "JSON.parse(req
   fi' sh "$runtime"
 exchange=$("${compose[@]}" config --format json | "$node_path" -p "JSON.parse(require('fs').readFileSync(0)).services.receiver.volumes.find(v=>v.target==='/var/lib/jam-profile-exchange').source")
 case "$exchange" in *[\"\%\\\$]*|*$'\n'*) echo 'Unsupported publisher exchange path' >&2; exit 1;; esac
-install -m 600 "$root/scripts/macos/validation-recovery.mjs" "$root/scripts/macos/profile-broker.mjs" "$root/scripts/macos/integration-pr.mjs" "$root/scripts/macos/git-scope.mjs" "$root/scripts/macos/profile-recipes.mjs" "$root/scripts/macos/static-quality.mjs" "$root/scripts/macos/unit-reporter.mjs" "$root/scripts/macos/calculator-deployment.mjs" "$root/scripts/macos/consultant-workspace.mjs" "$root/scripts/macos/consultants.mjs" "$root/scripts/macos/antigravity-consultant.mjs" "$root/scripts/macos/linux-adviser-runtime.mjs" "$root/scripts/macos/ci-adviser-runtime.mjs" "$base/publisher/"
-install -d -m 700 "$base/ci-onboarding"
-install -m 600 "$root/scripts/ci-onboarding/"{publisher-transport,publisher-preflight,app-publisher-credential,app-publisher-git-helper}.mjs "$base/ci-onboarding/"
-install -m 600 "$root/dist/src/project-values-reader.js" "$root/dist/src/profile-card.js" "$root/dist/src/broker-approval.js" "$base/publisher/runtime/"
-printf '%s\n' '{"type":"module"}' > "$base/publisher/runtime/package.json"
+"$node_path" "$root/scripts/install-publisher-layout.mjs" "$root" "$root/dist/src" "$base/publisher" "$base/ci-onboarding" 0600
 if [[ -n "$publisher" ]]; then
   "$node_path" --input-type=module - "$base/publisher/profile-recipes.mjs" "$publisher" <<'JS'
 import {readFileSync} from 'node:fs';
