@@ -82,12 +82,14 @@ export function parseVsemuArtifact(output, sha, tree) {
   return {manifest: summarizeArtifact(sha, tree, entries), entries};
 }
 
-async function artifactFiles(directory, path = "", entries = [], bounds = {bytes: 0}) {
+async function artifactFiles(directory, path = "", entries = [], bounds = {bytes: 0}, uid) {
   const absolute = join(directory, path);
   const info = await lstat(absolute);
+  if (uid!==undefined && (info.uid!==uid || (info.mode & 0o022)))
+    throw Error("Unsafe prior Vsemu Dev artifact owner");
   if (info.isDirectory()) {
     for (const name of await readdir(absolute))
-      await artifactFiles(directory, path ? path + "/" + name : name, entries, bounds);
+      await artifactFiles(directory, path ? path + "/" + name : name, entries, bounds, uid);
   } else {
     if (!info.isFile() || info.nlink !== 1 || info.size > itemLimit ||
         entries.length >= fileLimit || (bounds.bytes += info.size) > totalLimit)
@@ -95,6 +97,12 @@ async function artifactFiles(directory, path = "", entries = [], bounds = {bytes
     entries.push([path, await readFile(absolute)]);
   }
   return entries;
+}
+
+export async function collectVsemuDevAssets(directory, uid) {
+  return (await artifactFiles(directory,"",[],{bytes:0},uid))
+    .filter(([path]) => releasePath.test(path))
+    .map(([path,bytes]) => vsemuArtifactFile(path,bytes));
 }
 
 export async function verifyVsemuArtifact(folder, sha, tree) {

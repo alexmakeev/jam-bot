@@ -36,11 +36,12 @@ export async function verifyIntegrationPr(repo,number,revision,api,{targetBranch
 }
 
 // Recovery observes the existing branch and PR; it never creates a PR or pushes.
-export async function confirmIntegrationPublication(repo,revision,api,{targetBranch='dev'}={}){
+export async function confirmIntegrationPublication(repo,revision,api,{targetBranch='dev',requireCurrent=false}={}){
   const ref=await api('repos/'+repo+'/git/ref/heads/'+targetBranch);
   const head=ref.object?.sha;
   if(!/^[a-f0-9]{40}$/.test(head??'')||!/^[a-f0-9]{40}$/.test(revision))throw Error('Publication requires reconciliation');
   if(head!==revision){
+    if(requireCurrent)throw Error('Dev activation requires the current confirmed main revision');
     const comparison=await api('repos/'+repo+'/compare/'+revision+'...'+head);
     if(comparison.status!=='ahead'||comparison.merge_base_commit?.sha!==revision)throw Error('Publication requires reconciliation');
   }

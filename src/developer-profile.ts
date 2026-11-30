@@ -3164,6 +3164,23 @@ export async function integrateReady(
 			await atomicJson(publishReceipt, publication);
 			published = true;
 		}
+
+		if (usesVsemuValidation(topic)) {
+			const activationReceipt = join(dir,"dev-activated.json");
+			const existing = await readJson<NonNullable<Awaited<ReturnType<typeof exchange>>["devActivation"]>>(activationReceipt)
+				.catch((error:NodeJS.ErrnoException) => { if (error.code!=="ENOENT") throw error; });
+			const activation = existing ?? await (async()=>{
+				const intent = await readJson<Parameters<typeof exchange>[1] & {nativeVerdicts?: NativeVerdictProof[]}>(
+					join(dir,"publication-intent.json"));
+				const {nativeVerdicts:_proofs, ...request} = intent;
+				return (await exchange(store,{...request,action:"activate-vsemu-dev"},signal)).devActivation;
+			})();
+			if (!activation || activation.sha!==publication?.sha || activation.digest!==publication?.artifact?.digest ||
+				activation.sha!==candidate?.sha)
+				throw Error("Vsemu Dev activation requires reconciliation with the confirmed publication");
+			if (!existing) await atomicJson(activationReceipt,activation);
+		}
+
 		await checkNativeReports?.(entries);
 		if (members.length) {
 			const intent = await readJson<{ nativeVerdicts: NativeVerdictProof[] }>(join(dir, "publication-intent.json"));

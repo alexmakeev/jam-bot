@@ -20,9 +20,9 @@ export interface ContinuousBrokerRequest {
 	phase?: string;
 	brokerRequestId?: string;
 }
-type Purpose = "authorize" | "admit" | "operation" | "recover";
+type Purpose = "authorize" | "admit" | "operation" | "recover" | "activate";
 
-function ownedPath(path: string, kind: "file" | "directory", optional = false) {
+function ownedPath(path: string, kind: "file" | "directory", uid: number | undefined, optional = false) {
 	let info;
 	try {
 		info = lstatSync(path);
@@ -30,7 +30,7 @@ function ownedPath(path: string, kind: "file" | "directory", optional = false) {
 		if (optional && (error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
 	}
-	if (info.uid !== process.getuid?.() || (info.mode & 0o022) ||
+	if (info.uid !== uid || (info.mode & 0o022) ||
 		(kind === "file" ? !info.isFile() || info.nlink !== 1 : !info.isDirectory()))
 		throw Error("Unsafe continuous Task ledger path");
 }
@@ -50,13 +50,18 @@ function approvalMatches(row: Record<string, SQLOutputValue>, approval: TaskAppr
 			continuousEvidenceKey(approval.continuous);
 }
 
-function inspectTaskLedgerPath(path: string) {
+function inspectTaskLedgerPath(path: string, uid = process.getuid?.()) {
+	if (!Number.isSafeInteger(uid) || uid! < 0) throw Error("Invalid trusted continuous Task receiver UID");
 	if (!isAbsolute(path) || basename(path) !== "intake.sqlite" || realpathSync(path) !== path)
 		throw Error("Invalid continuous Task ledger path");
-	ownedPath(dirname(path), "directory");
-	ownedPath(path, "file");
-	ownedPath(path + "-wal", "file", true);
-	ownedPath(path + "-shm", "file", true);
+	ownedPath(dirname(path), "directory",uid);
+	ownedPath(path, "file",uid);
+	const localWriter = uid===process.getuid?.();
+	if (!localWriter && (lstatSync(dirname(path)).mode & 0o077))
+		throw Error("A cross-UID receiver ledger needs a private project directory");
+	// Cross-UID readers require receiver-owned live sidecars, so SQLite never needs to create one.
+	ownedPath(path + "-wal", "file",uid,localWriter);
+	ownedPath(path + "-shm", "file",uid,localWriter);
 }
 
 function integrationOperation(request: ContinuousBrokerRequest) {
@@ -98,11 +103,11 @@ function verifyCards(
 		const held = row && (row.localHold === 1 || ["abandon","abandoned","review"].includes(String(row.workerState)));
 		if (!row || (!staged && !admitted) || held || !approvalMatches(row, approval) ||
 			(purpose === "authorize" && row.workerState === "complete" && !completeReady) ||
-			(purpose === "recover" && !completeReady) ||
+			((purpose === "recover" || purpose === "activate") && !completeReady) ||
 			(purpose === "operation" && (!operation || !operationMatches(db, row, operation, issue))))
 			throw Error("Missing matching active admission in the continuous Task ledger");
 	}
-	if (purpose === "operation" && operation && integrationOperation(operation)) {
+	if (purpose === "activate" || (purpose === "operation" && operation && integrationOperation(operation))) {
 		const members = db.prepare(`SELECT h.issue FROM integration_heads h
 			JOIN integration_batches b ON b.id=h.batch WHERE h.superseded=0 AND b.state='active'`).all();
 		if (members.length !== seen.size || members.some(({issue}) => !seen.has(Number(issue))))
@@ -117,7 +122,7 @@ function operationDigest(request: ContinuousBrokerRequest, action = request.acti
 
 // Only the receiver's normal exchange submission can establish the exact broker request.
 export function recordContinuousTaskRequest(path: string, request: ContinuousBrokerRequest) {
-	if (["seed","project-profile","publication-status"].includes(request.action) || !existsSync(path)) return;
+	if (["seed","project-profile","publication-status","activate-vsemu-dev"].includes(request.action) || !existsSync(path)) return;
 	const db = new DatabaseSync(path);
 	try {
 		db.exec("PRAGMA busy_timeout=3000; BEGIN IMMEDIATE");
@@ -142,9 +147,9 @@ export function recordContinuousTaskRequest(path: string, request: ContinuousBro
 // The path is installed by the operator. A request never supplies the ledger or its identity.
 export function verifyContinuousTaskLedger(
 	path: string, scope: ContinuousTaskScope, cards: readonly ApprovedCard[], purpose: Purpose,
-	operation?: ContinuousBrokerRequest,
+	operation?: ContinuousBrokerRequest, trustedReceiverUid?: number,
 ) {
-	inspectTaskLedgerPath(path);
+	inspectTaskLedgerPath(path,trustedReceiverUid);
 	const db = new DatabaseSync(path, { readOnly: true });
 	try {
 		db.exec("PRAGMA busy_timeout=3000; PRAGMA query_only=ON; BEGIN");
@@ -155,15 +160,23 @@ export function verifyContinuousTaskLedger(
 			binding[0] !== scope.repoId || binding[1] !== scope.installation || binding[2] !== scope.repository)
 			throw Error("Continuous Task publisher enrollment does not match the receiver ledger");
 		verifyCards(db, cards, purpose, operation);
+		if (purpose === "activate" && (!operation || operation.action!=="activate-vsemu-dev" || !cards.length))
+			throw Error("Dev activation requires an original publication request");
 		if (operation) {
-			const action = purpose === "recover" ? "publish" : operation.action;
+			const action = purpose === "recover" || purpose === "activate" ? "publish" : operation.action;
 			const digest = operationDigest(operation, action);
 			if (operation.repo !== scope.repository ||
-				(operation.action !== "publication-status" && operation.brokerRequestId !== brokerRequestId(digest)) ||
+				(!["publication-status","activate-vsemu-dev"].includes(operation.action) && operation.brokerRequestId !== brokerRequestId(digest)) ||
 				!db.prepare("SELECT 1 FROM continuous_task_requests WHERE digest=? AND action=?").get(digest, action))
 				throw Error("Broker request has no matching durable receiver authorization");
 		}
+		const batch = purpose === "activate"
+			? db.prepare("SELECT id FROM integration_batches WHERE state='active'").get()?.id
+			: undefined;
+		if (purpose === "activate" && typeof batch !== "string")
+			throw Error("Dev activation requires the original active integration batch");
 		db.exec("COMMIT");
+		return batch;
 	} finally {
 		db.close();
 	}

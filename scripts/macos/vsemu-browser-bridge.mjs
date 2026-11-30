@@ -98,13 +98,13 @@ export async function serveVsemuBrowserBridge(exchange, config) {
       !/^sha256:[a-f0-9]{64}$/.test(project.image) || Object.keys(config.projects).length!==1)
     throw Error("The private browser bridge requires the single Vsemu App project");
   const reference=publisher.appCredential.reference;
-  const {server:receiver,journalPath,defaultClass}=publisher.continuous;
+  const {server:receiver,journalPath,defaultClass,trustedReceiverUid}=publisher.continuous;
   const scope={server:receiver, app:reference.app, account:reference.account, installation:reference.installation,
     generation:reference.generation, repoId:configured.repoId, repository:configured.repo,targetBranch:"main",defaultClass};
   const {bind,peer,port}=privateLink(project);
   const root=await leaseRoot(project);
   exchange=await realpath(exchange);
-  verifyContinuousTaskLedger(journalPath,scope,[],"authorize");
+  verifyContinuousTaskLedger(journalPath,scope,[],"authorize",undefined,trustedReceiverUid);
   const authorize=async request=>{
     for (const directory of ["migration-holds","revoked"]) {
       const blocked=await lstat(join(exchange,directory,scope.repository.toLowerCase())).catch(error=>{
@@ -113,7 +113,7 @@ export async function serveVsemuBrowserBridge(exchange, config) {
       });
       if (blocked) throw Error("Repository browser access is fenced");
     }
-    verifyContinuousTaskLedger(journalPath,scope,request.cards,"operation",request);
+    verifyContinuousTaskLedger(journalPath,scope,request.cards,"operation",request,trustedReceiverUid);
   };
   const sessions=new Map();
   const open=async key=>{

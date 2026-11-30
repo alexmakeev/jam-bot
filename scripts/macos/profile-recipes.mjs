@@ -61,6 +61,10 @@ export function projectRecipes(config) {
         typeof project.vsemuArtifactRoot!=='string' || !project.vsemuArtifactRoot.startsWith('/') ||
         project.qualityGate!==undefined || project.autoDeployCalculator || project.autoDeploySum))
       throw Error('Invalid trusted Vsemu validation profile');
+    if ((project.vsemuDevRoot!==undefined || project.vsemuDevOwnerUid!==undefined) && (project.recipe!==vsemuRecipe ||
+        typeof project.vsemuDevRoot!=='string' || !project.vsemuDevRoot.startsWith('/') ||
+        (project.vsemuDevOwnerUid!==undefined && (!Number.isSafeInteger(project.vsemuDevOwnerUid) || project.vsemuDevOwnerUid<0))))
+      throw Error('Invalid trusted Vsemu Dev root');
     if(project.qualityGate!==undefined&&project.qualityGate!=='development-static-v1')throw Error('Unknown Development quality gate');
   }
   return projects;

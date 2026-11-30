@@ -30,7 +30,8 @@ const vsemuProfile = scopedProject?.recipe === 'vsemu-vue-site-v1';
 const continuous = scopedPublisher?.continuous;
 if (continuous !== undefined) {
   const configInfo = await lstat(configurationPath);
-  if (!continuous || Object.keys(continuous).length !== 3 ||
+  if (!continuous || Object.keys(continuous).some(key=>!['server','defaultClass','journalPath','trustedReceiverUid'].includes(key)) ||
+      (continuous.trustedReceiverUid!==undefined && (!Number.isSafeInteger(continuous.trustedReceiverUid) || continuous.trustedReceiverUid<0)) ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(continuous.server ?? '') ||
       !['assignment','consultation','development'].includes(continuous.defaultClass) ||
       typeof continuous.journalPath !== 'string' || !isAbsolute(continuous.journalPath) ||
@@ -95,7 +96,9 @@ const continuousScope = continuous && {
   repoId: scopedPublisher.scope.repoId, repository: scopedPublisher.scope.repo, targetBranch:scopedPublisher.targetBranch,
   defaultClass: continuous.defaultClass,
 };
-const ledger = continuous && (await import('./runtime/continuous-task-ledger.js')).verifyContinuousTaskLedger;
+const verifyLedger = continuous && (await import('./runtime/continuous-task-ledger.js')).verifyContinuousTaskLedger;
+const ledger = verifyLedger && ((path,scope,cards,purpose,operation)=>
+  verifyLedger(path,scope,cards,purpose,operation,continuous.trustedReceiverUid));
 if (ledger) ledger(continuous.journalPath,continuousScope,[],'authorize');
 const scopedTransport = scopedPublisher
   ? await (await import('../ci-onboarding/publisher-transport.mjs')).openCiPublisher(scopedPublisher)
@@ -207,6 +210,48 @@ async function reconcileContinuousPublication(req) {
   return {sha:req.sha,alreadyPublished:true,awaitDeployment:false,...(artifact?{artifact}:{})};
 }
 
+async function activateConfirmedVsemuDev(req) {
+  if (!vsemuProfile || !scopedProject.vsemuDevRoot || targetBranch!=='main' || !sha(req.sha))
+    throw Error('Vsemu Dev activation requires its dedicated installed main publisher');
+  const directory=scopedProject.vsemuDevRoot;
+  const artifactRoot=scopedProject.vsemuArtifactRoot;
+  if (![root,artifactRoot,dirname(continuous.journalPath)].every(path=>
+      relative(path,directory).startsWith('../') && relative(directory,path).startsWith('../')))
+    throw Error('Vsemu Dev root must be separate from exchange, receiver state and build cache');
+  const readPublished = async () => {
+    await authorizedFiles(req,true);
+    const batch=ledger(continuous.journalPath,continuousScope,req.cards,'activate',req);
+    if (typeof batch!=='string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(batch))
+      throw Error('Vsemu Dev activation requires the original integration batch');
+    const receipt=join(dirname(continuous.journalPath),'integration',batch,'published.json');
+    if (await realpath(receipt)!==receipt) throw Error('Unsafe Vsemu publication receipt');
+    await regular(receipt,256*1024);
+    const info=await lstat(receipt);
+    const receiverUid=continuous.trustedReceiverUid ?? process.getuid?.();
+    const parents=await Promise.all([lstat(dirname(receipt)),lstat(dirname(dirname(receipt)))]);
+    if (info.uid!==receiverUid || (info.mode & 0o022) ||
+        parents.some(parent=>!parent.isDirectory() || parent.uid!==receiverUid || (parent.mode & 0o022)))
+      throw Error('Unsafe Vsemu publication receipt');
+    const publication=JSON.parse(await readFile(receipt,'utf8'));
+    if (publication.sha!==req.sha || publication.artifact?.digest!==req.artifact?.digest ||
+        publication.artifact?.tree!==req.artifact?.tree)
+      throw Error('Vsemu Dev activation differs from the durable publication receipt');
+    await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch,requireCurrent:true});
+    // The PR lookup may outlast a ref move. Read the pinned ref again before the local switch.
+    const ref=await gh('repos/'+req.repo+'/git/ref/heads/'+targetBranch);
+    if (ref.object?.sha!==req.sha) throw Error('Vsemu Dev activation requires the current confirmed main revision');
+    await requireUnheld(req.repo);
+    if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+    ledger(continuous.journalPath,continuousScope,req.cards,'activate',req);
+    return publication;
+  };
+  const {activateVsemuDev,requireVsemuDevLock}=await import('./vsemu-dev-activation.mjs');
+  await requireVsemuDevLock(directory);
+  const devActivation=await activateVsemuDev({directory,artifactRoot,devOwnerUid:scopedProject.vsemuDevOwnerUid,
+    publication:{sha:req.sha,artifact:req.artifact},readPublished});
+  return {sha:req.sha,artifact:req.artifact,devActivation};
+}
+
 function requiresLiveAcceptance(req){
   const project=projects[req.repo];
   return req.repo===calculatorRepo && project?.autoDeployCalculator===true &&
@@ -254,6 +299,7 @@ async function execute(dir) {
     await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
     return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
   }
+  if (req.action==='activate-vsemu-dev') return activateConfirmedVsemuDev(req);
   if (req.action==='candidate-browser') {
     if (!vsemuProfile || !sha(req.sha) || !/^integrator-browser:[a-f0-9-]{36}:[a-f0-9-]{36}$/.test(req.scope??''))
       throw Error('Invalid Vsemu Integrator browser request');
@@ -378,6 +424,13 @@ async function recoverClaim(dir,id){
       !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req) || !testRequestAllowed(req)) return storeUncertain(dir);
   const staged=join(dir,'answer.tmp');
   const pending=await readFile(staged,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;});
+
+  if (req.action==='activate-vsemu-dev') {
+    // This has only an idempotent local activation effect. The normal execution path still rechecks every gate.
+    await rm(staged,{force:true});
+    await reply(dir);
+    return;
+  }
   if (continuous && req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)) {
     const value=await reconcileContinuousPublication(req).catch(()=>null);
     if(!value)return storeUncertain(dir);

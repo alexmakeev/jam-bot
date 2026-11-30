@@ -58,6 +58,7 @@ test("combined artifact evidence binds checks, exact bytes, revision, browser, a
 	const {root,host}=await fixture(t);
 	const validation=await import(pathToFileURL(join(host,"vsemu-validation.mjs")).href);
 	const {activateVsemuDev}=await import(pathToFileURL(join(host,"vsemu-dev-activation.mjs")).href);
+	const {readVsemuDevRequest}=await import(pathToFileURL(join(host,"vsemu-dev-server.mjs")).href);
 	const frame=(path:string,text:string) => JSON.stringify([path,Buffer.from(text).toString("base64")]);
 	const files=[frame("index.html","<html>exact</html>"),frame("sw.js","worker"),frame(release+"catalog.js","app"),
 		frame(release+"catalog.css","style"),frame(release+"games/demo/index.html","<article>lesson</article>")];
@@ -82,7 +83,11 @@ test("combined artifact evidence binds checks, exact bytes, revision, browser, a
 	await writeFile(join(candidate,"manifest.json"),JSON.stringify(manifest));
 	assert.deepEqual(await validation.confirmedVsemuArtifact({vsemuArtifactRoot:artifactRoot},sha,artifact),artifact);
 	const directory=join(root,"dev");
-	await mkdir(join(directory,"releases","previous-release"),{recursive:true});
+	const previousAsset = "assets/releases/2026-11-29_18-00-00-"+"d".repeat(20)+"/games/demo/index.html";
+	const previous = join(directory,"releases","previous-release");
+	await mkdir(dirname(join(previous,previousAsset)),{recursive:true});
+	await writeFile(join(previous,previousAsset),"<article>retained</article>");
+	await writeFile(join(previous,"index.html"),"<html>old</html>");
 	await symlink("releases/previous-release",join(directory,"current"));
 	const publication={sha,artifact};
 	await assert.rejects(activateVsemuDev({directory,artifactRoot,publication,readPublished:async()=>({sha:base,artifact})}), /current verified publication/);
@@ -90,9 +95,17 @@ test("combined artifact evidence binds checks, exact bytes, revision, browser, a
 	let reads=0;
 	await assert.rejects(activateVsemuDev({directory,artifactRoot,publication,readPublished:async()=> ++reads===1 ? publication : {sha:base,artifact}}), /current verified publication/);
 	assert.equal(await readlink(join(directory,"current")),"releases/previous-release");
+	await assert.rejects(readVsemuDevRequest(directory,"/"+release+"catalog.js"),{code:"ENOENT"});
 	await activateVsemuDev({directory,artifactRoot,publication,readPublished:async()=>publication});
 	assert.equal(await readlink(join(directory,"previous")),"releases/previous-release");
 	assert.match(await readlink(join(directory,"current")),new RegExp(sha));
+	assert.equal((await readVsemuDevRequest(directory,"/")).data.toString(),"<html>exact</html>");
+	assert.equal((await readVsemuDevRequest(directory,"/"+previousAsset.replace("index.html",""))).data.toString(),"<article>retained</article>");
+	assert.equal((await readVsemuDevRequest(directory,"/"+release+"catalog.js")).cacheControl,"public, max-age=31536000, immutable");
+	await assert.rejects(readVsemuDevRequest(directory,"/retained-assets/forbidden.json"), /Unknown public Dev path/);
+	await assert.rejects(readVsemuDevRequest(directory,"/"+release+"..%2F..%2Fmanifest.json"), /Unknown public Dev path/);
+	await writeFile(join(previous,previousAsset),"<article>changed</article>");
+	await assert.rejects(readVsemuDevRequest(directory,"/"+previousAsset),/bytes changed/);
 	assert.equal((await activateVsemuDev({directory,artifactRoot,publication,readPublished:async()=>publication})).alreadyActive,true);
 	await writeFile(join(candidate,"dist","index.html"),"<html>other bytes</html>");
 	await assert.rejects(validation.confirmedVsemuArtifact({vsemuArtifactRoot:artifactRoot},sha,artifact), /differs from its manifest/);
