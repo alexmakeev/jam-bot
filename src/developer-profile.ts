@@ -109,9 +109,11 @@ import {
 	developmentContract,
 	hasAppliedDevelopmentRecovery,
 	isUnitTest,
+	originalDevelopmentContract,
 	pinDevelopmentRecovery,
 	recoveredArchitectureReceipt,
 	verifiedGovernanceProposal,
+	verifyCatalogSuccessorProposal,
 	pinDevelopmentContract,
 	prepareDevelopmentSpecification,
 	developmentProposalInstructions,
@@ -127,6 +129,7 @@ import {
 	unavailableDevelopmentEvidence,
 } from "./development-recovery.js";
 import { verifyDecisionComment } from "./material-decision.js";
+import { savedVsemuDraftSuccessor } from "./vsemu-draft-successor.js";
 
 interface ProfileRun extends WorkerScheduling {
 	redRetry?: RedRetry;
@@ -202,9 +205,10 @@ const topicRedTree = (topic: Topic, store: string, base: string, sha: string) =>
 	redExecutionTree(store,base,sha,topicUnitPath(topic));
 const requireTopicRed = (topic: Topic, ...args: Parameters<typeof requireAssertionRed>) =>
 	(usesVsemuValidation(topic) ? requireVsemuAssertionRed : requireAssertionRed)(...args);
-function requireTopicGreen(topic: Topic, log: string, sha: string, tree?: string, artifact?: {digest: string; tree: string}) {
+function requireTopicGreen(topic: Topic, log: string, sha: string, tree?: string, artifact?: {digest: string; tree: string},
+	catalogRequired = false) {
 	return usesVsemuValidation(topic)
-		? requireVsemuGreen(log,sha,tree,artifact)
+		? requireVsemuGreen(log,sha,tree,artifact,catalogRequired)
 		: requireGreenQuality(log,sha,tree);
 }
 
@@ -618,12 +622,14 @@ async function reviewedDesign(
 	context: string,
 	draft: string,
 	contract?: DevelopmentContract,
+	successor?: string,
 ) {
 	const typedAdvice = p.nativeStage?.nativeVerdicts && typedAdviceFor(p.topic);
+	const card = await brokerCard(p.state,p.issue,p.approval);
 	const run = await externalReview(
 		p.state,
 		p.topic,
-		[await brokerCard(p.state, p.issue, p.approval)],
+		[successor && contract ? {...card,recipeIdentity:contract.recipe.identity} : card],
 		"architecture",
 		{
 			requirements: scope,
@@ -669,6 +675,8 @@ async function reviewedDesign(
 		}
 	}
 	const notes = adviserNotes(run);
+	if (successor && !run.advice.some(reply=>reply.status==="ok" && reply.text.trim()))
+		throw Error("Vsemu draft successor requires recorded independent architecture advice");
 	if (!notes) return draft;
 	const adviserDigest = p.nativeStage?.nativeReports || p.nativeStage?.structuredReports
 		? fingerprint(JSON.stringify([run.inputDigest, run.advice]))
@@ -692,8 +700,8 @@ async function reviewedDesign(
 					45000,
 				),
 			true,
-			"architecture-final-contract-v1",
-			undefined,
+			successor ? "architecture-final-capability-"+successor : "architecture-final-contract-v1",
+			successor ? recoveredArchitectureReceipt : undefined,
 			undefined,
 			adviserDigest,
 		);
@@ -1723,6 +1731,41 @@ async function reviewSpecificationRecovery(p: ProfileRun, journal: Journal) {
 	);
 }
 
+async function reviewCatalogDraftSuccessor(p: ProfileRun, journal: Journal, scope: string) {
+	const saved=await savedVsemuDraftSuccessor(p.topic,p.state,journal,p.issue,p.signal);
+	if (!saved) return;
+	const folder=directory(p.state,p.issue);
+	const original=await originalDevelopmentContract(folder);
+	const seed=await readJson<{sha:string;dev?:string}>(join(folder,"checkout.json"));
+	if (!original || seed.sha!==original.base || seed.dev!==seed.sha)
+		throw Error("Vsemu successor lost the original checkout");
+	const project={
+		store:join(p.state,"project.git"),tree:join(p.state,"worktrees",String(p.issue)),
+		branch:"jam/issue-"+p.issue,base:seed.sha,expected:seed.dev,
+	};
+	if (await git(project.tree,"rev-parse","HEAD")!==project.base ||
+		await git(project.tree,"branch","--show-current")!==project.branch ||
+		await git(project.tree,"status","--porcelain"))
+		throw Error("Vsemu successor original worktree is no longer exact");
+	const {contract,originalDraft,input,digest}=saved;
+	const context=await projectContext(project.tree,p.card.files,p.card.task,true);
+	const evidence=reviewPacket({
+		originalDraft,approvedProofMapping:JSON.stringify(input.mapping),currentProjectEvidence:context,
+	},26000);
+	const draft=await stage(p,"architect","Resolve only the prior unsupported checks through the approved installed capability. "+
+		"Retain the prior requirement coverage and map each verbatim requirement to the approved checks. "+
+		developmentProposalInstructions(contract,p.approval)+"\n"+evidence,
+		true,"architecture-draft-capability-"+digest,"catalog-successor-draft.json");
+	const spec=await reviewedDesign(p,scope,evidence,draft,contract,digest);
+	verifyCatalogSuccessorProposal(original,contract,p.approval,originalDraft,input.mapping,spec);
+	await pinDevelopmentRecovery(folder,original,contract,digest);
+	journal.checkpointSpecification(p.issue,JSON.stringify(project));
+	recordProgress(p.state,p.issue,"draft-capability-successor:"+digest,
+		"Resumed the original approved specification with an assisted catalog capability review. Verified GitHub decision comment "+
+		saved.actor.comment+" and preserved the original draft.");
+	return {contract,project,spec};
+}
+
 export async function runDeveloperProfile(p: ProfileRun) {
 	const { card, topic, issue, state, signal } = p;
 	const dir = directory(state, issue);
@@ -1824,7 +1867,10 @@ export async function runDeveloperProfile(p: ProfileRun) {
 				);
 				return;
 			}
-			if (saved && saved !== "starting") {
+			const catalogSuccessor = saved === "starting" ? await reviewCatalogDraftSuccessor(p,progress,scope) : undefined;
+			if (catalogSuccessor) {
+				({contract,project,spec}=catalogSuccessor);
+			} else if (saved && saved !== "starting") {
 				project = JSON.parse(saved) as Project;
 				const resume = (project as Project & { correcting?: boolean })
 					.correcting;
@@ -2663,6 +2709,10 @@ export async function integrateReady(
 				return { ...head, ...ready };
 			}),
 		);
+		const catalogCapability = usesVsemuValidation(topic) ? (await Promise.all(entries.map(
+			async ({ issue }) => (await savedDevelopmentContract(directory(state, issue)))?.recipe.capability,
+		))).find(Boolean) : undefined;
+		const catalogRequired = Boolean(catalogCapability);
 		const nativeMembers = entries.filter(entry => journal.db.prepare(
 			"SELECT 1 FROM intake WHERE issue=? AND action='task' AND nativeVerdicts=1").get(entry.issue));
 		if (nativeMembers.length && (nativeMembers.length !== entries.length || !reviewTransport))
@@ -2952,6 +3002,7 @@ export async function integrateReady(
 					topic, tested.log ?? "", candidate.sha,
 					await git(store, "rev-parse", candidate.sha + "^{tree}"),
 					tested.artifact,
+					catalogRequired,
 				);
 			await atomicJson(join(dir, "tests.json"), tested);
 			const workspacePath = join(
@@ -3002,7 +3053,9 @@ export async function integrateReady(
 				if (!tested.artifact || !pinnedWorkspace) throw Error("The Vsemu Integrator requires the verified candidate artifact");
 				const scoped=await exchange(store,{...req,action:"candidate-browser",
 					scope:"integrator-browser:"+batch.id+":"+randomUUID(),artifact:tested.artifact},signal);
-				if (scoped.sha!==candidate!.sha || !scoped.candidateBrowser) throw Error("Missing scoped Vsemu Integrator browser lease");
+				if (scoped.sha!==candidate!.sha || !scoped.candidateBrowser ||
+					Boolean(scoped.candidateBrowser.catalog)!==catalogRequired)
+					throw Error("Missing scoped Vsemu Integrator browser lease for the required checks");
 				return {repoId:topic.repoId,repository:topic.repository,revision:candidate!.sha,artifact:tested.artifact,
 					lease:validateVsemuBrowserLease(scoped.candidateBrowser,candidate!.sha,tested.artifact)};
 			})();
@@ -3109,7 +3162,8 @@ export async function integrateReady(
 			});
 			if (vsemuBrowser && (review.browserEvidence?.revision!==vsemuBrowser.revision ||
 				review.browserEvidence?.artifact!==vsemuBrowser.artifact.digest ||
-				review.browserEvidence?.navigated!==true || review.browserEvidence?.snapshot!==true))
+				review.browserEvidence?.navigated!==true || review.browserEvidence?.snapshot!==true ||
+				(catalogRequired && review.browserEvidence.catalog!=="home-family-draft-navigation")))
 				throw Error("The original native Integrator browser evidence is missing");
 			const batchPassed = passedReview(review.output, review.outcome);
 			await atomicJson(join(dir, "integrator.json"), review);
@@ -3172,15 +3226,32 @@ export async function integrateReady(
 			const activationReceipt = join(dir,"dev-activated.json");
 			const existing = await readJson<NonNullable<Awaited<ReturnType<typeof exchange>>["devActivation"]>>(activationReceipt)
 				.catch((error:NodeJS.ErrnoException) => { if (error.code!=="ENOENT") throw error; });
-			const activation = existing ?? await (async()=>{
+			const activation = existing && !catalogRequired ? existing : await (async()=>{
 				const intent = await readJson<Parameters<typeof exchange>[1] & {nativeVerdicts?: NativeVerdictProof[]}>(
 					join(dir,"publication-intent.json"));
 				const {nativeVerdicts:_proofs, ...request} = intent;
-				return (await exchange(store,{...request,action:"activate-vsemu-dev"},signal)).devActivation;
+				return (await exchange(store,{...request,
+					action:existing ? "verify-vsemu-dev" : "activate-vsemu-dev"},signal)).devActivation;
 			})();
 			if (!activation || activation.sha!==publication?.sha || activation.digest!==publication?.artifact?.digest ||
 				activation.sha!==candidate?.sha)
 				throw Error("Vsemu Dev activation requires reconciliation with the confirmed publication");
+			if (catalogRequired) {
+				const proof=activation.proof;
+				const expected=publication.artifact;
+				if (!proof || !expected || proof.version!==1 || proof.batch!==batch.id ||
+					proof.generation!==topic.continuous?.generation || proof.capability!==catalogCapability ||
+					proof.sha!==candidate.sha || proof.artifact?.tree!==expected.tree ||
+					proof.artifact?.digest!==expected.digest || proof.target!==
+						"releases/jam-"+candidate.sha+"-"+expected.digest.slice(0,16)+"/dist" ||
+					proof.evidence?.catalog?.version!==1 || proof.evidence.catalog.revision!==candidate.sha ||
+					proof.evidence.catalog.tree!==expected.tree || proof.evidence.catalog.artifact!==expected.digest ||
+					proof.evidence.catalog.check!=="home-family-draft-navigation" ||
+					!/^[a-f0-9]{64}$/.test(proof.evidence.served))
+					throw Error("Profile broker: Vsemu Dev verification hold: missing exact served catalog proof");
+				if (existing && JSON.stringify(existing)!==JSON.stringify(activation))
+					throw Error("Profile broker: Vsemu Dev verification hold: the recorded served proof changed");
+			}
 			if (!existing) await atomicJson(activationReceipt,activation);
 		}
 
@@ -3322,7 +3393,8 @@ export async function integrateReady(
 	} catch (err) {
 		const error = err instanceof Error ? err.message : "Integration failed";
 		await atomicJson(join(dir, "failure.json"), { error, published });
-		if (error.startsWith("Deployed acceptance failed for ")) {
+		if (error.startsWith("Deployed acceptance failed for ") ||
+			error.startsWith("Profile broker: Vsemu Dev verification hold: ")) {
 			queue.finish(batch.id, "failed");
 			for (const entry of batch.entries) {
 				recordProgress(

@@ -1,6 +1,6 @@
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { collectVsemuDevAssets, confirmedVsemuArtifact, verifyVsemuArtifact } from "./vsemu-validation.mjs";
+import { collectVsemuDevAssets, confirmedVsemuArtifact, verifyVsemuArtifact, VsemuDevProofFailure } from "./vsemu-validation.mjs";
 import { devAssetRelease, devReleasePath, retainedAssetsName } from "./vsemu-dev-server.mjs";
 
 async function ownedDirectory(path,uid=process.getuid?.()) {
@@ -133,4 +133,92 @@ export async function activateVsemuDev({directory,artifactRoot,devOwnerUid=proce
   } finally {
     await rm(stage,{recursive:true,force:true});
   }
+}
+
+async function readDevRecord(file) {
+  const info=await lstat(file).catch(error=>{if(error.code!=="ENOENT")throw error;});
+  if (!info) return;
+  if (!info.isFile() || info.uid!==process.getuid?.() || info.nlink!==1 || (info.mode & 0o077) || info.size>16384)
+    throw new VsemuDevProofFailure("Unsafe Dev proof record");
+  return JSON.parse(await readFile(file,"utf8"));
+}
+
+async function syncRecord(file,record) {
+  const handle=await open(file,"wx",0o600);
+  try {
+    await handle.writeFile(JSON.stringify(record));
+    await handle.sync();
+  } finally { await handle.close(); }
+  const folder=await open(join(file,".."),"r");
+  try { await folder.sync(); } finally { await folder.close(); }
+}
+
+export async function activateAndProveVsemuDev({directory,artifactRoot,devOwnerUid,readPublished,publication,batch,
+  generation,capability,prove,verifyOnly=false}) {
+  const {sha,artifact}=publication;
+  if (!/^[a-f0-9-]{36}$/.test(batch) || !Number.isSafeInteger(generation) || generation<1 ||
+      !/^[a-f0-9]{64}$/.test(capability) || typeof prove!=="function")
+    throw new VsemuDevProofFailure("Invalid Dev activation authorization");
+  const location=join(artifactRoot,".dev-intent");
+  if (!verifyOnly) await mkdir(location,{mode:0o700,recursive:true});
+  await ownedDirectory(location).catch(()=>{
+    throw new VsemuDevProofFailure("Missing or unsafe Dev proof custody");
+  });
+  const intentPath=join(location,batch+".json");
+  const target="releases/jam-"+sha+"-"+artifact.digest.slice(0,16)+"/dist";
+  const identity={version:1,batch,generation,capability,sha,artifact,target};
+  const assertPublished=async()=>{
+    const live=await readPublished();
+    if (live.sha!==sha || live.artifact?.tree!==artifact.tree || live.artifact?.digest!==artifact.digest || live.batch!==batch)
+      throw new VsemuDevProofFailure("The published Dev subject changed");
+    return live;
+  };
+  await assertPublished();
+  await confirmedVsemuArtifact({vsemuArtifactRoot:artifactRoot},sha,artifact);
+  let intent=await readDevRecord(intentPath).catch(()=>{
+    throw new VsemuDevProofFailure("Uncertain saved Dev activation intent");
+  });
+  if (!intent) {
+    if (verifyOnly) throw new VsemuDevProofFailure("Missing original Dev activation intent");
+    const previous=await existingPointer(directory);
+    intent={identity,previous:previous ?? null};
+    await syncRecord(intentPath,intent);
+    if (previous!==target)
+      await activateVsemuDev({directory,artifactRoot,devOwnerUid,publication,readPublished:assertPublished});
+  }
+  if (JSON.stringify(intent.identity)!==JSON.stringify(identity) || await existingPointer(directory)!==target ||
+      (intent.previous!==null && !devReleasePath.test(intent.previous)))
+    throw new VsemuDevProofFailure("Saved Dev activation requires the original pointer and authorization");
+  if (intent.previous && intent.previous!==target) {
+    const retained=await readlink(join(directory,"previous")).catch(()=>undefined);
+    if (retained!==intent.previous)
+      throw new VsemuDevProofFailure("Dev rollback target changed or was not retained");
+    await ownedDirectory(join(directory,retained),retained.startsWith("releases/jam-") ? process.getuid?.() : devOwnerUid);
+  }
+  const installed=await verifyVsemuArtifact(join(directory,target,".."),sha,artifact.tree);
+  if (installed.digest!==artifact.digest) throw new VsemuDevProofFailure("Activated Dev artifact changed");
+  const outcomePath=join(location,batch+"-proof-outcome.json");
+  const outcome=await readDevRecord(outcomePath);
+  if (outcome) {
+    if (JSON.stringify(outcome.identity)!==JSON.stringify(identity) || !outcome.evidence)
+      throw new VsemuDevProofFailure(outcome.failure ?? "Saved Dev proof differs from this release");
+    return {sha,digest:artifact.digest,previous:intent.previous,proof:{...identity,evidence:outcome.evidence}};
+  }
+  if (verifyOnly) throw new VsemuDevProofFailure("Missing original Dev verification outcome");
+  const attemptFiles=[1,2].map(number=>join(location,batch+"-proof-"+number+".json"));
+  const slot=(await Promise.all(attemptFiles.map(readDevRecord))).findIndex(record=>!record);
+  if (slot<0) throw new VsemuDevProofFailure("Dev verification attempt limit reached");
+  await syncRecord(attemptFiles[slot],{identity,attempt:slot+1});
+  let evidence;
+  try {
+    evidence=await prove(join(artifactRoot,sha),installed);
+    await assertPublished();
+    if (await existingPointer(directory)!==target)
+      throw new VsemuDevProofFailure("Dev pointer changed during verification");
+  } catch (error) {
+    if (error instanceof VsemuDevProofFailure) await syncRecord(outcomePath,{identity,failure:error.message});
+    throw error;
+  }
+  await syncRecord(outcomePath,{identity,evidence});
+  return {sha,digest:artifact.digest,previous:intent.previous,proof:{...identity,evidence}};
 }

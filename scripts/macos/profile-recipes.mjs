@@ -61,6 +61,11 @@ export function projectRecipes(config) {
         typeof project.vsemuArtifactRoot!=='string' || !project.vsemuArtifactRoot.startsWith('/') ||
         project.qualityGate!==undefined || project.autoDeployCalculator || project.autoDeploySum))
       throw Error('Invalid trusted Vsemu validation profile');
+    if (project.vsemuCatalogCard !== undefined && (project.recipe !== vsemuRecipe ||
+        !positiveId(project.vsemuCatalogCard?.number) || !positiveId(project.vsemuCatalogCard?.issueId) ||
+        !/^[a-f0-9]{64}$/.test(project.vsemuCatalogCard?.capability ?? "") ||
+        Object.keys(project.vsemuCatalogCard).length !== 3))
+      throw Error('Invalid trusted Vsemu catalog acceptance card');
     if ((project.vsemuDevRoot!==undefined || project.vsemuDevOwnerUid!==undefined) && (project.recipe!==vsemuRecipe ||
         typeof project.vsemuDevRoot!=='string' || !project.vsemuDevRoot.startsWith('/') ||
         (project.vsemuDevOwnerUid!==undefined && (!Number.isSafeInteger(project.vsemuDevOwnerUid) || project.vsemuDevOwnerUid<0))))
@@ -77,12 +82,17 @@ function selectedBrowserChecks(project,issues){
   return {image:project.sumBrowserImage??project.calculatorBrowserImage,site:project.sumBrowserImage?'sum':'calculator',checks};
 }
 
+export const vsemuCatalogRequired = (project, issues) =>
+  project.recipe === vsemuRecipe && issues.includes(project.vsemuCatalogCard?.number);
+
 export function developmentRecipe(project,issue,deployed){
   if(!project||(project.qualityGate!=='development-static-v1' && project.recipe!==vsemuRecipe)||!Number.isSafeInteger(issue)||issue<1)return;
   const browser=selectedBrowserChecks(project,[issue]);
   const checks=['baseline','assertion-red','worker-green','combined-green'];
   if(browser.image)checks.push('browser-'+browser.site,...browser.checks.map(name=>'browser-'+name));
   if(project.recipe===vsemuRecipe)checks.push('browser-vsemu');
+  const catalog = vsemuCatalogRequired(project,[issue]);
+  if(catalog)checks.push('browser-vsemu-catalog','deployed-vsemu-catalog');
   if(deployed)checks.push('deployed-svg');
   const publicationScope=project.recipe===compiledRecipe && issue===project.controlledIssue && !deployed &&
     project.releaseProfile?.profileRef==='dev' && !project.releaseProfile.recipe &&
@@ -90,8 +100,10 @@ export function developmentRecipe(project,issue,deployed){
     ? 'dev-only' : undefined;
   const inputs=[project.recipe,project.qualityGate,project.image,browser.image??null,checks];
   if(publicationScope)inputs.push(publicationScope);
+  if(catalog)inputs.push(project.vsemuCatalogCard);
   const identity=createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
-  return {version:1,issue,recipe:project.recipe,identity,checks,...(publicationScope?{publicationScope}:{})};
+  return {version:1,issue,recipe:project.recipe,identity,checks,...(publicationScope?{publicationScope}:{}),
+    ...(catalog?{capability:project.vsemuCatalogCard.capability}:{})};
 }
 
 export function developmentRecipePredecessor(project,issue,deployed){
@@ -99,6 +111,8 @@ export function developmentRecipePredecessor(project,issue,deployed){
   if(current?.publicationScope==='dev-only'){
     return developmentRecipe({...project,controlledIssue:undefined},issue,deployed);
   }
+  if (current?.checks.includes("browser-vsemu-catalog"))
+    return developmentRecipe({...project,vsemuCatalogCard:undefined},issue,deployed);
 }
 
 const buildAndTest = `
@@ -181,7 +195,8 @@ async function runBrowser({html,source,server,baseline,sha,image,name,checks,sit
 
 export async function testCandidate({project,tree,files,sha,base,name,approvedIssues=[],stage}) {
   if (project.recipe===vsemuRecipe)
-    return (await import('./vsemu-validation.mjs')).testVsemuCandidate({project,tree,files,sha,base,name,stage});
+    return (await import('./vsemu-validation.mjs')).testVsemuCandidate({project,tree,files,sha,base,name,stage,
+      catalog:vsemuCatalogRequired(project,approvedIssues)});
   const compiled=project.recipe===compiledRecipe;
   const build=compiled||project.recipe==='typescript-build';
   if(compiled&&(project.image!==ownRecipeImage||project.qualityGate!=='development-static-v1'||

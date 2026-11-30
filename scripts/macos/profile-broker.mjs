@@ -9,7 +9,7 @@ import {recoverValidation} from './validation-recovery.mjs';
 import {vsemuSeedLimit,withReceiverExchangeOutputs} from './receiver-exchange.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {calculatorRepo,queueCalculator,reconcileCalculator,sandboxRepo,queueSandbox,reconcileSandbox} from './calculator-deployment.mjs';
-import {allowsCohortRequest,developmentRecipe,developmentRecipePredecessor,projectRecipes,scopedIssueCohort,testCandidate} from './profile-recipes.mjs';
+import {allowsCohortRequest,developmentRecipe,developmentRecipePredecessor,projectRecipes,scopedIssueCohort,testCandidate,vsemuCatalogRequired} from './profile-recipes.mjs';
 import { brokerFiles } from './runtime/broker-approval.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -193,6 +193,9 @@ async function authorizedFiles(req,recovery=false){
       throw Error('Trusted Development recipe differs from the approved specification contract');
     const base='repos/'+req.repo;
     const issue=await gh(base+'/issues/'+card.issue);
+    const catalog=projects[req.repo].vsemuCatalogCard;
+    if (catalog?.number===card.issue && issue.id!==catalog.issueId)
+      throw Error('The Vsemu catalog acceptance issue identity changed');
     if (cohort && cohort.get(card.issue) !== issue.id) throw Error('Scoped cohort issue identity changed');
     if (testEnrollment && (testEnrollment.issueId !== issue.id ||
       createHash('sha256').update(JSON.stringify([issue.title, issue.body??''])).digest('hex') !== testEnrollment.content))
@@ -252,12 +255,32 @@ async function activateConfirmedVsemuDev(req) {
     await requireUnheld(req.repo);
     if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
     ledger(continuous.journalPath,continuousScope,req.cards,'activate',req);
-    return publication;
+    return {...publication,batch};
   };
-  const {activateVsemuDev,requireVsemuDevLock}=await import('./vsemu-dev-activation.mjs');
+  const {activateVsemuDev,activateAndProveVsemuDev,requireVsemuDevLock}=await import('./vsemu-dev-activation.mjs');
   await requireVsemuDevLock(directory);
-  const devActivation=await activateVsemuDev({directory,artifactRoot,devOwnerUid:scopedProject.vsemuDevOwnerUid,
-    publication:{sha:req.sha,artifact:req.artifact},readPublished});
+  const activation={directory,artifactRoot,devOwnerUid:scopedProject.vsemuDevOwnerUid,
+    publication:{sha:req.sha,artifact:req.artifact},readPublished};
+  const catalog=vsemuCatalogRequired(scopedProject,req.cards.map(card=>card.issue));
+  const verifyOnly=req.action==='verify-vsemu-dev';
+  if (verifyOnly && !catalog) throw Error("No Vsemu catalog verification was authorized");
+  let devActivation;
+  if (catalog) {
+    const {proveVsemuServedDev,VsemuDevProofFailure}=await import('./vsemu-validation.mjs');
+    const {batch}=await readPublished();
+    try {
+      devActivation=await activateAndProveVsemuDev({...activation,batch,generation:continuousScope.generation,
+        capability:scopedProject.vsemuCatalogCard.capability,verifyOnly,
+        prove:(folder,manifest)=>proveVsemuServedDev(folder,manifest,scopedProject.image,
+          'jam-vsemu-browser-'+batch.replaceAll('-','').slice(0,20))});
+    } catch (error) {
+      if (error instanceof VsemuDevProofFailure)
+        throw Error('Vsemu Dev verification hold: '+error.message);
+      throw error;
+    }
+  } else {
+    devActivation=await activateVsemuDev(activation);
+  }
   return {sha:req.sha,artifact:req.artifact,devActivation};
 }
 
@@ -316,7 +339,7 @@ async function execute(dir,output) {
     await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
     return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
   }
-  if (req.action==='activate-vsemu-dev') return activateConfirmedVsemuDev(req);
+  if (req.action==='activate-vsemu-dev' || req.action==='verify-vsemu-dev') return activateConfirmedVsemuDev(req);
   if (req.action==='candidate-browser') {
     if (!vsemuProfile || !sha(req.sha) || !/^integrator-browser:[a-f0-9-]{36}:[a-f0-9-]{36}$/.test(req.scope??''))
       throw Error('Invalid Vsemu Integrator browser request');
@@ -458,7 +481,7 @@ async function recoverClaim(dir,id,output){
   const staged=join(dir,'answer.tmp');
   const pending=await (output ? output.readClaim() : readFile(staged,'utf8')).catch(e=>{if(e.code!=='ENOENT')throw e;});
 
-  if (req.action==='activate-vsemu-dev') {
+  if (req.action==='activate-vsemu-dev' || req.action==='verify-vsemu-dev') {
     // This has only an idempotent local activation effect. The normal execution path still rechecks every gate.
     if (output) await output.discardClaim();
     else await rm(staged,{force:true});

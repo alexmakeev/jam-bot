@@ -72,8 +72,8 @@ export function reviewEvidenceSource(receipt: Receipt) {
 export async function roleRefused(
 	job: RoleStage,
 	attempt: Pick<Attempt, "challenge" | "startedAt" | "completedAt">,
+	config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"),
 ) {
-	const config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 	const name = job.role + "-" + job.issue + "-" + attempt.challenge.slice(0, 6);
 	const types = [
 		nativeRoleType(job.role, job.workspaceManifest),
@@ -103,9 +103,9 @@ export async function roleRefused(
 	return false;
 }
 
-export async function observe(job: RoleStage, attempt: Attempt) {
-	const config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
-	if (await roleRefused(job, attempt)) return { refused: true };
+export async function observe(job: RoleStage, attempt: Attempt,
+	config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude")) {
+	if (await roleRefused(job, attempt, config)) return { refused: true };
 	const name = job.role + "-" + job.issue + "-" + attempt.challenge.slice(0, 6);
 	const vsemuWorkspace=scopedVsemuWorkspaceMailbox(job);
 	const sessions = [
@@ -249,7 +249,8 @@ export async function mandatoryReview(
 		} else if (await roleRefused(job, attempt)) return stop(refusal);
 		if (job.vsemuBrowser && (receipt.browserEvidence?.revision!==job.revision ||
 			receipt.browserEvidence.artifact!==job.vsemuBrowser.artifact.digest ||
-			receipt.browserEvidence.navigated!==true || receipt.browserEvidence.snapshot!==true))
+			receipt.browserEvidence.navigated!==true || receipt.browserEvidence.snapshot!==true ||
+			(job.vsemuBrowser.lease.catalog && receipt.browserEvidence.catalog!=="home-family-draft-navigation")))
 			return stop("The original Vsemu Integrator browser evidence is missing");
 		const blocker = reportedRuntimeBlocker(job.role, receipt.output, receipt.outcome);
 		if (blocker) return stop(blocker.message);

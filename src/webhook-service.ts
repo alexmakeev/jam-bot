@@ -602,9 +602,9 @@ async function main() {
 		await serveBootstrap(state);
 		return;
 	}
-	if (cmd === "recover-vsemu-seed") {
+	if (cmd === "recover-vsemu-seed" || cmd === "recover-vsemu-draft") {
 		await requireOwnerLock(join(state,"owner.lock"));
-		if (!action || id) throw Error("Expected one protected seed recovery control");
+		if (!action || id) throw Error("Expected one protected Vsemu recovery control");
 		const shared=configuredSharedConsumer();
 		if (!shared?.continuous || shared.byId.size!==1 || shared.server!==serverIdentity(state))
 			throw Error("Seed recovery requires the installed dedicated continuous receiver");
@@ -624,12 +624,18 @@ async function main() {
 		const topic={...route.topic,continuous:{server:shared.server,app:shared.connection.app,account:shared.connection.account,
 			generation:binding.generation,repoId:binding.id,repository:binding.name,installation:shared.connection.installation,
 			targetBranch:shared.continuous.targetBranch,defaultClass:shared.continuous.defaultClass}};
-		const {recoverVsemuSeed,vsemuSeedRecovery}=await import("./vsemu-seed-recovery.js");
-		const input=vsemuSeedRecovery.parse(privateControl<unknown>(action));
 		const journal=new Journal(join(route.state,"intake.sqlite"));
 		try {
-			console.log(JSON.stringify(await recoverVsemuSeed(input,{state:route.state,
-				exchange:required("JAM_PROFILE_EXCHANGE"),bundle:join(dirname(action),"seed.bundle")},topic,journal)));
+			if (cmd === "recover-vsemu-seed") {
+				const {recoverVsemuSeed,vsemuSeedRecovery}=await import("./vsemu-seed-recovery.js");
+				const input=vsemuSeedRecovery.parse(privateControl<unknown>(action));
+				console.log(JSON.stringify(await recoverVsemuSeed(input,{state:route.state,
+					exchange:required("JAM_PROFILE_EXCHANGE"),bundle:join(dirname(action),"seed.bundle")},topic,journal)));
+			} else {
+				const {recoverVsemuDraft,vsemuDraftControl}=await import("./vsemu-draft-successor.js");
+				const input=vsemuDraftControl.parse(privateControl<unknown>(action));
+				console.log(JSON.stringify(await recoverVsemuDraft(topic,route.state,journal,dirname(action),input)));
+			}
 		} finally { journal.db.close(); }
 		return;
 	}

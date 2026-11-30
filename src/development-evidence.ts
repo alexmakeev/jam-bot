@@ -232,6 +232,7 @@ export function requireVsemuAssertionRed(
 
 export function requireVsemuGreen(
 	log: string, revision: string, tree?: string, artifact?: {digest: string; tree: string},
+	catalogRequired = false,
 ) {
 	const {execution, tests, units} = vsemuReceipt(log, revision, tree);
 	if (execution.stage === "test-red" || execution.productionRevision !== revision ||
@@ -249,6 +250,15 @@ export function requireVsemuGreen(
 		if (!artifact || artifact.tree !== execution.tree ||
 			browser.revision !== revision || browser.artifact !== artifact.digest)
 			throw Error("Vsemu Chromium did not verify the exact artifact");
+	}
+	if (catalogRequired) {
+		const catalog = z.strictObject({
+			version: z.literal(1), revision: identity, tree: identity,
+			artifact: z.string().regex(/^[a-f0-9]{64}$/), check: z.literal("home-family-draft-navigation"),
+		}).parse(one(log, "Vsemu catalog: "));
+		if (!artifact || catalog.revision !== revision || catalog.tree !== execution.tree ||
+			catalog.tree !== artifact.tree || catalog.artifact !== artifact.digest)
+			throw Error("Vsemu Chromium catalog did not verify the exact artifact");
 	}
 	return units;
 }

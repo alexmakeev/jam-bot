@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -214,7 +215,7 @@ async function publishArtifact(location, output, sha, tree, verifyBrowser) {
   }
 }
 
-export async function testVsemuCandidate({project,tree,files,stage,sha,base,name}) {
+export async function testVsemuCandidate({project,tree,files,stage,sha,base,name,catalog=false}) {
   if (!revision.test(sha) || !revision.test(base) || !["test-red","test-head","test","publish"].includes(stage))
     throw Error("Invalid Vsemu validation inputs");
   const git = async (...args) => (await run("git",["-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",...args],
@@ -242,7 +243,7 @@ export async function testVsemuCandidate({project,tree,files,stage,sha,base,name
     ...mount(unitReporter,"/gate/unit-reporter.mjs"),...mount(buildRunner,"/gate/vsemu-build-export.mjs")];
   const command = (params,args=[]) => [...code,...args,"--entrypoint","sh",project.image,"-c",setup,"vsemu",...params];
   const invoke = (args,maxBuffer=1024*1024) => run("docker",args,{timeout:85000,maxBuffer});
-  const verifyBrowser = (folder,manifest) => runVsemuBrowser(folder,manifest,project.image,name+"-browser");
+  const verifyBrowser = (folder,manifest) => runVsemuBrowser(folder,manifest,project.image,name+"-browser",{catalog});
 
   try {
     let unit;
@@ -278,7 +279,9 @@ export async function testVsemuCandidate({project,tree,files,stage,sha,base,name
       const {stdout} = await invoke(command(["/gate/vsemu-build-export.mjs"]),40*1024*1024);
       ({manifest,browser} = await publishArtifact(location,stdout,sha,executionTree,verifyBrowser));
     }
-    log += "\nVsemu browser: "+JSON.stringify(browser);
+    const {catalog:catalogProof,...browserProof}=browser;
+    log += "\nVsemu browser: "+JSON.stringify(browserProof);
+    if (catalogProof) log+="\nVsemu catalog: "+JSON.stringify(catalogProof);
     return {tests, log, artifact:{digest:manifest.digest, tree:executionTree}};
   } catch (error) {
     throw Error("Validation failed for "+vsemuRecipe+"\n"+String(error.message).slice(-9000));
@@ -298,14 +301,17 @@ export async function confirmedVsemuArtifact(project, sha, expected) {
   return {tree:actual.tree,digest:actual.digest};
 }
 
-export async function runVsemuBrowser(folder, manifest, image, name, {marker,signal}={}) {
+export async function runVsemuBrowser(folder, manifest, image, name, {marker,signal,catalog=false,servedSocket}={}) {
   if (!/^sha256:[a-f0-9]{64}$/.test(image) || !/^(?:jam-check-[a-f0-9-]{36}-browser|jam-vsemu-browser-[a-f0-9]{20})$/.test(name))
     throw Error("Invalid isolated Vsemu browser identity");
   const args=[...isolatedArgs(name),
     ...mount(join(folder,"dist"),"/artifact"),...mount(join(folder,"manifest.json"),"/gate/manifest.json"),
     ...mount(browserRunner,"/gate/vsemu-candidate-browser.mjs")];
   if (marker) args.push("--env","JAM_VSEMU_REVIEW_MARKER="+marker);
-  const argv=[...args,"--entrypoint","node",image,"/gate/vsemu-candidate-browser.mjs",...(marker?["--snapshot"]:[])];
+  if (servedSocket) args.push(...mount(servedSocket,"/run/jam-dev.sock"));
+  const mode=servedSocket ? "--served-catalog" :
+    marker ? (catalog ? "--snapshot-catalog" : "--snapshot") : catalog ? "--catalog" : undefined;
+  const argv=[...args,"--entrypoint","node",image,"/gate/vsemu-candidate-browser.mjs",...(mode?[mode]:[])];
   try {
     const {stdout}=await run("docker",argv,{timeout:marker?35000:85000,maxBuffer:1024*1024,signal});
     const evidence=JSON.parse(stdout);
@@ -313,8 +319,95 @@ export async function runVsemuBrowser(folder, manifest, image, name, {marker,sig
         (marker ? evidence.marker!==marker || typeof evidence.view!=="string" || evidence.view.length>12000
           : JSON.stringify(evidence.checks)!==JSON.stringify(checks)))
       throw Error("Vsemu Chromium evidence differs from the candidate");
+    const expectedCatalog = catalog ? {
+      version:1,revision:manifest.revision,tree:manifest.tree,artifact:manifest.digest,
+      check:"home-family-draft-navigation",
+    } : undefined;
+    if (JSON.stringify(evidence.catalog)!==JSON.stringify(expectedCatalog))
+      throw Error("Vsemu catalog evidence differs from the reviewed candidate");
     return evidence;
   } finally {
     await run("docker",["rm","-f",name],{timeout:10000}).catch(()=>{});
+  }
+}
+
+export class VsemuDevProofFailure extends Error {}
+
+export async function verifyVsemuServedFile(origin, path, expected) {
+  const response = await fetch(new URL(path,origin), {redirect:"manual",signal:AbortSignal.timeout(5000)});
+  if (!response.ok || !response.body || response.headers.get("content-type")!==expected.contentType ||
+      response.headers.get("cache-control")!==expected.cacheControl)
+    throw new VsemuDevProofFailure("Dev response differs from reviewed artifact: "+path);
+  const reader=response.body.getReader();
+  const chunks=[];
+  let size=0;
+  try {
+    for (let part=await reader.read(); !part.done; part=await reader.read()) {
+      size+=part.value.byteLength;
+      if (size>expected.bytes) throw new VsemuDevProofFailure("Dev response is oversized: "+path);
+      chunks.push(part.value);
+    }
+  } finally { await reader.cancel().catch(()=>{}); }
+  const bytes=Buffer.concat(chunks);
+  if (size!==expected.bytes || digest(bytes)!==expected.sha256)
+    throw new VsemuDevProofFailure("Dev response bytes differ from reviewed artifact: "+path);
+  return bytes;
+}
+
+export async function proveVsemuServedDev(folder,manifest,image,name) {
+  const origin="http://127.0.0.1:4183";
+  const containerIdentity=async() => (await run("docker",["inspect","--format",
+    '{{.Id}}|{{.State.Running}}|{{.State.StartedAt}}|{{range index .NetworkSettings.Ports "4183/tcp"}}{{.HostIp}}:{{.HostPort}}{{end}}',
+    "vsemu-dev"],{timeout:5000})).stdout.trim();
+  const container=await containerIdentity();
+  if (!/^[a-f0-9]{64}\|true\|[^|]+\|127\.0\.0\.1:4183$/.test(container))
+    throw new VsemuDevProofFailure("Dev container does not own the expected private endpoint");
+  const filter=new Map(manifest.files.map(file=>["/"+file.path,file]));
+  const checked=new Map();
+  const temp=await mkdtemp(join(dirname(folder),".dev-proof-"));
+  const socket=join(temp,"dev.sock");
+  let failure;
+  let requests=0;
+  const read=async path=>{
+    const file=filter.get(path==="/" ? "/index.html" : path);
+    if (!file || ++requests>manifest.files.length*4)
+      throw new VsemuDevProofFailure("Dev request outside reviewed artifact: "+path);
+    const bytes=await verifyVsemuServedFile(origin,path,file);
+    checked.set(path,file.sha256);
+    return {file,bytes};
+  };
+  const relay=createServer(async (request,response)=>{
+    if (!["GET","HEAD"].includes(request.method)) return response.writeHead(405).end();
+    try {
+      const {file,bytes}=await read(request.url);
+      response.writeHead(200,{"Content-Type":file.contentType,"Cache-Control":file.cacheControl});
+      response.end(request.method==="HEAD" ? undefined : bytes);
+    } catch (error) {
+      failure ??= error;
+      response.writeHead(503).end();
+    }
+  });
+  try {
+    await read("/sw.js");
+    await new Promise((resolve,reject)=>{
+      relay.once("error",reject);
+      relay.listen(socket,resolve);
+    });
+    await chmod(socket,0o666);
+    const evidence=await runVsemuBrowser(folder,manifest,image,name,{catalog:true,servedSocket:socket}).catch(error=>{
+      if (failure) throw failure;
+      if (error.code!==undefined && error.code!==1) throw error;
+      throw new VsemuDevProofFailure("Dev Chromium checks failed");
+    });
+    if (failure) throw failure;
+    if (!checked.has("/") || ![...checked.keys()].some(path=>path.endsWith("/catalog.js")) ||
+        await containerIdentity()!==container)
+      throw new VsemuDevProofFailure("Dev endpoint changed or did not serve the reviewed application");
+    await read("/");
+    await read("/sw.js");
+    return {catalog:evidence.catalog,served:digest(JSON.stringify([...checked].sort())),container};
+  } finally {
+    if (relay.listening) await new Promise(resolve=>relay.close(resolve));
+    await rm(temp,{recursive:true,force:true});
   }
 }

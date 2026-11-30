@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -90,7 +91,7 @@ test("the isolated source handoff is readable under a private umask and contains
 test("combined artifact evidence binds checks, exact bytes, revision, browser, and atomic activation", async t => {
 	const {root,host}=await fixture(t);
 	const validation=await import(pathToFileURL(join(host,"vsemu-validation.mjs")).href);
-	const {activateVsemuDev}=await import(pathToFileURL(join(host,"vsemu-dev-activation.mjs")).href);
+	const {activateVsemuDev,activateAndProveVsemuDev}=await import(pathToFileURL(join(host,"vsemu-dev-activation.mjs")).href);
 	const {readVsemuDevRequest}=await import(pathToFileURL(join(host,"vsemu-dev-server.mjs")).href);
 	const frame=(path:string,text:string) => JSON.stringify([path,Buffer.from(text).toString("base64")]);
 	const files=[frame("index.html","<html>exact</html>"),frame("sw.js","worker"),frame(release+"catalog.js","app"),
@@ -106,6 +107,12 @@ test("combined artifact evidence binds checks, exact bytes, revision, browser, a
 		checks:["lesson-frame","wrong-answer","correct-answer","stage-one","reload-persistence"]});
 	const artifact={tree,digest:manifest.digest};
 	assert.equal(requireVsemuGreen([checked,units,browser].join("\n"),sha,tree,artifact).passed,6);
+	const log=[checked,units,browser].join("\n");
+	const catalog = {version:1,revision:sha,tree,artifact:manifest.digest,check:"home-family-draft-navigation"};
+	const addCatalog = (proof: typeof catalog) => log + "\nVsemu catalog: " + JSON.stringify(proof);
+	assert.equal(requireVsemuGreen(addCatalog(catalog),sha,tree,artifact,true).passed,6);
+	assert.throws(()=>requireVsemuGreen(log,sha,tree,artifact,true),/trusted Vsemu catalog/);
+	assert.throws(()=>requireVsemuGreen(addCatalog({...catalog,tree:base}),sha,tree,artifact,true),/exact artifact/);
 	assert.throws(()=>requireVsemuGreen([checked,units,browser].join("\n"),sha,tree,{...artifact,digest:"7".repeat(64)}), /Chromium/);
 	const artifactRoot=join(root,"artifacts"), candidate=join(artifactRoot,sha);
 	for (const [path,bytes] of entries) {
@@ -140,8 +147,60 @@ test("combined artifact evidence binds checks, exact bytes, revision, browser, a
 	await writeFile(join(previous,previousAsset),"<article>changed</article>");
 	await assert.rejects(readVsemuDevRequest(directory,"/"+previousAsset),/bytes changed/);
 	assert.equal((await activateVsemuDev({directory,artifactRoot,publication,readPublished:async()=>publication})).alreadyActive,true);
+	const nextDev=join(root,"next-dev");
+	await mkdir(join(nextDev,"releases","previous-release"),{recursive:true});
+	await writeFile(join(nextDev,"releases","previous-release","index.html"),"<html>old fixture</html>");
+	await symlink("releases/previous-release",join(nextDev,"current"));
+	const batch="c9c6fa3a-b078-4ede-9052-81c810d6f674";
+	let proofs=0;
+	const activation={
+		directory:nextDev,artifactRoot,publication,batch,generation:2,capability:"1".repeat(64),
+		readPublished:async()=>({...publication,batch}),
+		prove:async()=>{
+			if (++proofs===1) throw Error("fixture interrupted after activation");
+			return {catalog,served:"f".repeat(64)};
+		},
+	};
+	await assert.rejects(activateAndProveVsemuDev(activation),/interrupted after activation/);
+	const activated=await stat(join(nextDev,"current"));
+	const exact=await activateAndProveVsemuDev(activation);
+	assert.equal((await stat(join(nextDev,"current"))).ino,activated.ino);
+	assert.equal(await readlink(join(nextDev,"previous")),"releases/previous-release");
+	assert.equal(exact.proof.batch,batch);
+	assert.deepEqual(await activateAndProveVsemuDev(activation),exact);
+	assert.equal(proofs,2);
+	await assert.rejects(activateAndProveVsemuDev({...activation,generation:3}),/original pointer and authorization/);
+	await unlink(join(nextDev,"current"));
+	await symlink("releases/previous-release",join(nextDev,"current"));
+	await assert.rejects(activateAndProveVsemuDev(activation),/original pointer and authorization/);
+	assert.equal(await readlink(join(nextDev,"current")),"releases/previous-release");
+	assert.equal(proofs,2);
 	await writeFile(join(candidate,"dist","index.html"),"<html>other bytes</html>");
 	await assert.rejects(validation.confirmedVsemuArtifact({vsemuArtifactRoot:artifactRoot},sha,artifact), /differs from its manifest/);
+});
+
+test("Dev proof compares the actual response and rejects stale bytes, redirects and a disconnected server", async t=>{
+	const {host}=await fixture(t);
+	const {verifyVsemuServedFile,vsemuArtifactFile}=await import(pathToFileURL(join(host,"vsemu-validation.mjs")).href);
+	const exact=Buffer.from('<main>current</main>');
+	const file=vsemuArtifactFile("index.html",exact);
+	let status=200, bytes=exact;
+	const server=createServer((_request,response)=>{
+		response.writeHead(status,{"Content-Type":file.contentType,"Cache-Control":file.cacheControl,Location:"/other"});
+		response.end(bytes);
+	});
+	await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+	t.after(()=>server.close());
+	const address=server.address();
+	assert.ok(address && typeof address==="object");
+	const origin="http://127.0.0.1:"+address.port;
+	assert.deepEqual(await verifyVsemuServedFile(origin,"/",file),exact);
+	bytes=Buffer.from('<main>changed</main>');
+	await assert.rejects(verifyVsemuServedFile(origin,"/",file),/bytes differ/);
+	status=302;
+	await assert.rejects(verifyVsemuServedFile(origin,"/",file),/response differs/);
+	await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+	await assert.rejects(verifyVsemuServedFile(origin,"/",file), /fetch failed/);
 });
 
 test("native browser neutral qualification rejects public or credential-bearing routes", () => {

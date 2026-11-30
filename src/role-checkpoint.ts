@@ -51,6 +51,7 @@ export async function checkpointRole(
 	run = runRoleStage,
 	recover: (job: RoleStage, attempt: Parameters<typeof observe>[1]) => Promise<RoleObservation> = observe,
 	emitResult = true,
+	observationOnly?: Nonce,
 ) {
 	if (job.structured && (run === runRoleStage || recover === observe))
 		throw Error("Structured role requires its original recovery policy");
@@ -75,6 +76,8 @@ export async function checkpointRole(
 		(name) => name.startsWith(job.role + "-") && name.endsWith(".json"),
 	)) {
 		const previousPath = join(roles, name);
+		if (observationOnly && name !== id + ".json")
+			throw Error("Observation-only recovery found another role checkpoint");
 		const previous = await readJson<Checkpoint>(previousPath);
 		if (previous.failure) {
 			const detail = previous.failureDetail ?? previous.failure;
@@ -177,6 +180,9 @@ export async function checkpointRole(
 		throw Error("Role checkpoint differs from its original native verdict subject");
 	if (saved && !isDeepStrictEqual(saved.structuredContext,structuredContext))
 		throw Error("Structured checkpoint differs from its original pinned workspace identity or purpose");
+	if (observationOnly && (!saved || saved.challenge!==observationOnly || saved.attempt!==1 ||
+		saved.nativeDeferred || job.structured || job.nativeVerdict))
+		throw Error("Observation-only recovery needs the exact original native attempt");
 	const checkpoint: Checkpoint = saved ?? {
 		version: 2,
 		session: job.session,
@@ -230,6 +236,7 @@ export async function checkpointRole(
 						name +
 						"; architect diagnosis is required",
 				);
+				if (observationOnly) throw failure;
 				checkpoint.failure = failure.message;
 				checkpoint.failureCategory = failure.category;
 				checkpoint.failureDetail = failure.localDetail;
@@ -248,6 +255,8 @@ export async function checkpointRole(
 				receipt = observed.receipt;
 				break;
 			}
+			if (observationOnly)
+				throw Error("Observation-only recovery found no verified original receipt");
 			if (checkpoint.nativeDeferred)
 				throw new NativeRoleDeferred(checkpoint.nativeDeferred);
 			if (job.structured || job.nativeVerdict) {
@@ -362,6 +371,7 @@ export async function checkpointRole(
 		if (blocker) throw blocker;
 	} catch (error) {
 		const failure = roleStageFailure(job.role, error);
+		if (observationOnly) throw failure;
 		checkpoint.failure = failure.message;
 		checkpoint.failureCategory = failure.category;
 		checkpoint.failureDetail = failure.localDetail;

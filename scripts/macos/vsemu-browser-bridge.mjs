@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { privateVsemuBrowserHost, vsemuCandidateBrowserUrl } from "./runtime/vsemu-browser-binding.js";
 import { verifyContinuousTaskLedger } from "./runtime/continuous-task-ledger.js";
 import { confirmedVsemuArtifact, runVsemuBrowser, verifyVsemuArtifact } from "./vsemu-validation.mjs";
+import { vsemuCatalogRequired } from "./profile-recipes.mjs";
 
 const keyFor = token=>createHash("sha256").update(token).digest("hex");
 const bridgeOptions={requestTimeout:45000,headersTimeout:5000,maxHeaderSize:4096};
@@ -39,7 +40,10 @@ function candidateBrowserHandler({lease,peer,authorize,render,close}) {
         if (Object.keys(body).length!==1 || body.url!==navigationUrl) return send(403,{error:"Not the exact candidate URL"});
         navigating??=render();
         rendered=await navigating;
-        if (rendered.revision!==lease.revision || rendered.artifact!==lease.artifact.digest || rendered.marker!==lease.marker)
+        if (rendered.revision!==lease.revision || rendered.artifact!==lease.artifact.digest || rendered.marker!==lease.marker ||
+            (lease.catalog && (rendered.catalog?.revision!==lease.revision ||
+              rendered.catalog?.tree!==lease.artifact.tree || rendered.catalog?.artifact!==lease.artifact.digest ||
+              rendered.catalog?.check!=="home-family-draft-navigation")))
           throw Error("Candidate browser output differs from the approved artifact");
         await authorize();
         return send(200,{navigated:true});
@@ -50,7 +54,8 @@ function candidateBrowserHandler({lease,peer,authorize,render,close}) {
         return send(200,rendered);
       }
       if (req.url==="/attest" && snapshot)
-        return send(200,{revision:lease.revision,artifact:lease.artifact.digest,navigated:true,snapshot:true});
+        return send(200,{revision:lease.revision,artifact:lease.artifact.digest,navigated:true,snapshot:true,
+          ...(lease.catalog?{catalog:rendered.catalog.check}:{})});
       return send(404,{error:"Unknown candidate browser operation"});
     } catch {
       if (!res.headersSent) send(503,{error:"Scoped Vsemu browser is unavailable"});
@@ -83,8 +88,10 @@ function privateLink(project) {
 export async function issueVsemuBrowserLease({project,request}) {
   const {bind,port}=privateLink(project);
   const artifact=await confirmedVsemuArtifact(project,request.sha,request.artifact);
+  const catalog=vsemuCatalogRequired(project,request.cards.map(card=>card.issue));
   const lease={revision:request.sha,artifact,token:randomBytes(32).toString("hex"),
-    marker:randomBytes(32).toString("hex"),expiresAt:Date.now()+18*60_000,endpoint:"http://"+bind+":"+port+"/"};
+    marker:randomBytes(32).toString("hex"),expiresAt:Date.now()+18*60_000,endpoint:"http://"+bind+":"+port+"/",
+    ...(catalog?{catalog:true}:{})};
   const root=await leaseRoot(project);
   await writeFile(join(root,keyFor(lease.token)+".json"),JSON.stringify({lease,request}),{mode:0o600,flag:"wx"});
   return lease;
@@ -125,6 +132,7 @@ export async function serveVsemuBrowserBridge(exchange, config) {
     if (keyFor(lease.token)!==key || !/^[a-f0-9]{40}$/.test(lease.revision) ||
         !/^[a-f0-9]{64}$/.test(lease.marker) || lease.expiresAt<=Date.now() ||
         request.action!=="candidate-browser" || request.sha!==lease.revision ||
+        Boolean(lease.catalog)!==vsemuCatalogRequired(project,request.cards.map(card=>card.issue)) ||
         request.artifact?.digest!==lease.artifact.digest || request.artifact?.tree!==lease.artifact.tree)
       throw Error("Invalid Vsemu browser bridge scope");
     await authorize(request);
@@ -133,7 +141,8 @@ export async function serveVsemuBrowserBridge(exchange, config) {
     const render=async()=>{
       const manifest=await verifyVsemuArtifact(artifact,lease.revision,lease.artifact.tree);
       if (manifest.digest!==lease.artifact.digest) throw Error("Candidate browser artifact changed");
-      return runVsemuBrowser(artifact,manifest,project.image,"jam-vsemu-browser-"+lease.marker.slice(0,20),{marker:lease.marker,signal:signal.signal});
+      return runVsemuBrowser(artifact,manifest,project.image,"jam-vsemu-browser-"+lease.marker.slice(0,20),
+        {marker:lease.marker,signal:signal.signal,catalog:lease.catalog});
     };
     const close=()=>{
       signal.abort();

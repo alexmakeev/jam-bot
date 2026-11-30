@@ -16,6 +16,7 @@ export interface VsemuBrowserLease {
 	revision: string;
 	artifact: {digest: string; tree: string};
 	expiresAt: number;
+	catalog?: true;
 }
 
 export interface VsemuBrowserEvidence {
@@ -23,12 +24,14 @@ export interface VsemuBrowserEvidence {
 	artifact: string;
 	navigated: true;
 	snapshot: true;
+	catalog?: "home-family-draft-navigation";
 }
 
 export function validateVsemuBrowserLease(lease: VsemuBrowserLease, revision: string, artifact: {digest:string;tree:string}) {
 	if (!lease || !artifact || !sha.test(revision) || !sha.test(artifact.tree) || !digest.test(artifact.digest) ||
 		lease.revision!==revision || lease.artifact?.digest!==artifact.digest || lease.artifact?.tree!==artifact.tree ||
 		!digest.test(lease.token) || !digest.test(lease.marker) || lease.token===lease.marker ||
+		(lease.catalog !== undefined && lease.catalog !== true) ||
 		!Number.isSafeInteger(lease.expiresAt) || lease.expiresAt<=Date.now() ||
 		lease.expiresAt>Date.now()+25*60_000)
 		throw Error("Vsemu browser lease differs from the approved candidate");
@@ -52,7 +55,8 @@ export async function callVsemuBrowser(lease: VsemuBrowserLease, operation: "nav
 export function verifyVsemuBrowserVerdict(output:string, lease:VsemuBrowserLease, proof: VsemuBrowserEvidence) {
 	const lines=output.trimEnd().split("\n");
 	if (lines.pop()!=="Browser proof: "+lease.marker || proof.revision!==lease.revision ||
-		proof.artifact!==lease.artifact.digest || proof.navigated!==true || proof.snapshot!==true)
+		proof.artifact!==lease.artifact.digest || proof.navigated!==true || proof.snapshot!==true ||
+		(lease.catalog && proof.catalog!=="home-family-draft-navigation"))
 		throw Error("The Integrator did not return the original scoped Vsemu browser proof");
 	return {output:lines.join("\n").trimEnd(),browserEvidence:proof};
 }

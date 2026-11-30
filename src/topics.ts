@@ -89,6 +89,10 @@ export async function openTopic(
 	const journal = new Journal(join(state, "intake.sqlite"));
 	try {
 		const route = { topic, state, journal };
+		if (topic.repoId===1448506403 && topic.repository==="alexmakeev/vsemu-ru") {
+			const {preflightVsemuDraftStart}=await import("./vsemu-draft-successor.js");
+			await preflightVsemuDraftStart(topic,state,journal);
+		}
 		journal.start(topic);
 		return route;
 	} catch (error) {

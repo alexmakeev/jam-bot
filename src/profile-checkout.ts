@@ -85,6 +85,7 @@ interface Request {
 		| "project-profile"
 		| "publication-status"
 		| "activate-vsemu-dev"
+		| "verify-vsemu-dev"
 		| "candidate-browser"
 		| "seed"
 		| "test-red"
@@ -212,7 +213,20 @@ export interface BrokerResult {
 	dev?: string;
 	artifact?: {digest: string; tree: string};
 	candidateBrowser?: VsemuBrowserLease;
-	devActivation?: {sha: string; digest: string; alreadyActive?: true; previous?: string};
+	devActivation?: {
+		sha: string;
+		digest: string;
+		alreadyActive?: true;
+		previous?: string | null;
+		proof?: {
+			version: 1; batch: string; generation: number; capability: string;
+			sha: string; artifact: { digest: string; tree: string }; target: string;
+			evidence: {
+				catalog: { version: 1; revision: string; tree: string; artifact: string; check: string };
+				served: string;
+			};
+		};
+	};
 	tests?: string[];
 	log?: string;
 	alreadyPublished?: boolean;
@@ -332,7 +346,7 @@ export async function exchange(
 		process.env.JAM_PROFILE_EXCHANGE ?? "/var/lib/jam-profile-exchange";
 	// Unscoped seeds deliberately read current remote state during integration reconciliation.
 	const durable =
-		!["project-profile", "publication-status", "activate-vsemu-dev"].includes(request.action) &&
+		!["project-profile", "publication-status", "activate-vsemu-dev", "verify-vsemu-dev"].includes(request.action) &&
 		(request.action !== "seed" || Boolean(request.scope));
 	const digest = createHash("sha256")
 		.update(JSON.stringify(request, orderJsonFields))
@@ -422,7 +436,7 @@ export async function exchange(
 			}
 			const temp = await mkdtemp(join(root, ".preparing-"));
 			try {
-				if (request.sha && request.action !== "activate-vsemu-dev") {
+				if (request.sha && !["activate-vsemu-dev","verify-vsemu-dev"].includes(request.action)) {
 					const tmp = join(temp, "export");
 					await git(temp, "init", "--bare", "export");
 					await git(tmp, "fetch", "--no-tags", repository, request.sha);

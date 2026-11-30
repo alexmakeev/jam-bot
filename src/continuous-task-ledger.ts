@@ -129,7 +129,7 @@ function operationDigest(request: ContinuousBrokerRequest, action = request.acti
 
 // Only the receiver's normal exchange submission can establish the exact broker request.
 export function recordContinuousTaskRequest(path: string, request: ContinuousBrokerRequest) {
-	if (["seed","project-profile","publication-status","activate-vsemu-dev"].includes(request.action) || !existsSync(path)) return;
+	if (["seed","project-profile","publication-status","activate-vsemu-dev","verify-vsemu-dev"].includes(request.action) || !existsSync(path)) return;
 	const db = new DatabaseSync(path);
 	try {
 		db.exec("PRAGMA busy_timeout=3000; BEGIN IMMEDIATE");
@@ -167,13 +167,13 @@ export function verifyContinuousTaskLedger(
 			binding[0] !== scope.repoId || binding[1] !== scope.installation || binding[2] !== scope.repository)
 			throw Error("Continuous Task publisher enrollment does not match the receiver ledger");
 		verifyCards(db, cards, purpose, operation);
-		if (purpose === "activate" && (!operation || operation.action!=="activate-vsemu-dev" || !cards.length))
+		if (purpose === "activate" && (!operation || !["activate-vsemu-dev","verify-vsemu-dev"].includes(operation.action) || !cards.length))
 			throw Error("Dev activation requires an original publication request");
 		if (operation) {
 			const action = purpose === "recover" || purpose === "activate" ? "publish" : operation.action;
 			const digest = operationDigest(operation, action);
 			if (operation.repo !== scope.repository ||
-				(!["publication-status","activate-vsemu-dev"].includes(operation.action) && operation.brokerRequestId !== brokerRequestId(digest)) ||
+				(!["publication-status","activate-vsemu-dev","verify-vsemu-dev"].includes(operation.action) && operation.brokerRequestId !== brokerRequestId(digest)) ||
 				!db.prepare("SELECT 1 FROM continuous_task_requests WHERE digest=? AND action=?").get(digest, action))
 				throw Error("Broker request has no matching durable receiver authorization");
 		}
