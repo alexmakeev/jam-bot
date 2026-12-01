@@ -34,6 +34,13 @@ const hostModules = [
   "vsemu-unit-tests.mjs",
   "vsemu-validation.mjs",
 ];
+const containerInputs = new Set([
+  "unit-reporter.mjs",
+  "vsemu-build-export.mjs",
+  "vsemu-candidate-browser.mjs",
+  "vsemu-source-check.mjs",
+  "vsemu-unit-tests.mjs",
+]);
 const compiledModules = ["broker-approval.js", "continuous-task.js", "continuous-task-ledger.js", "profile-card.js", "project-values-reader.js", "vsemu-browser-binding.js", "vsemu-validation.js"];
 const onboardingModules = [
   "app-publisher-credential.mjs",
@@ -45,12 +52,12 @@ const runtime = join(publisher, "runtime");
 const files = [
   ...hostModules.map(name => ({
     path: join(publisher, name),
-    mode: Number.parseInt(mode, 8),
+    mode: containerInputs.has(name) ? 0o644 : Number.parseInt(mode, 8),
     bytes: readFileSync(join(root, "scripts/macos", name)),
   })),
   ...compiledModules.map(name => ({
     path: join(runtime, name),
-    mode: 0o600,
+    mode: name === "vsemu-validation.js" ? 0o644 : 0o600,
     bytes: readFileSync(join(compiled, name)),
   })),
   ...onboardingModules.map(name => ({

@@ -53,7 +53,15 @@ for (const mode of ["0600", "0700"]) {
         'const m = await import(process.env.JAM_TEST_INSTALLED_MODULE); if (typeof m.verifyPublishedVsemuHost !== "function") process.exit(1);'],
         {encoding:"utf8",env:{...process.env,JAM_TEST_INSTALLED_MODULE:pathToFileURL(installedClosure).href}});
       assert.equal(loaded.status, 0, loaded.stderr);
+      for (const input of ["unit-reporter.mjs", "vsemu-build-export.mjs", "vsemu-candidate-browser.mjs",
+        "vsemu-source-check.mjs", "vsemu-unit-tests.mjs"]) {
+        assert.equal((await stat(join(publisher,input))).mode & 0o777, 0o644, input);
+        assert.deepEqual(await readFile(join(publisher,input)), await readFile(join(source,"scripts/macos",input)));
+      }
       const runtime = join(publisher, "runtime");
+      assert.equal((await stat(join(runtime,"vsemu-validation.js"))).mode & 0o777,0o644);
+      assert.deepEqual(await readFile(join(runtime,"vsemu-validation.js")),await readFile(join(compiled,"vsemu-validation.js")));
+      assert.equal((await stat(runtime)).mode & 0o777,0o700);
       assert.deepEqual(JSON.parse(await readFile(join(runtime, "package.json"), "utf8")), { type: "module" });
       assert.equal(await readFile(join(runtime, "profile-card.js"), "utf8"), "profile-card.js");
       const transport = "publisher-transport.mjs";
