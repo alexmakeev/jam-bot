@@ -212,6 +212,12 @@ export class IntegrationQueue {
 			const members = this.db
 				.prepare("SELECT issue,sha FROM integration_members WHERE batch=?")
 				.all(id);
+			const table = (name: string) => this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name=?").get(name);
+			if (members.some(({issue}) => (
+				table("continuous_task_withdrawals") && this.db.prepare("SELECT 1 FROM continuous_task_withdrawals WHERE issue=?").get(issue!)
+			) || (
+				table("continuous_task_archive") && this.db.prepare("SELECT 1 FROM continuous_task_archive WHERE issue=?").get(issue!)
+			))) throw Error("A withdrawn or archived integration member cannot be retried");
 			if (
 				!members.length ||
 				members.some((m) => {

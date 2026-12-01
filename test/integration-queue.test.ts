@@ -223,3 +223,19 @@ test("generic retry cannot claim a batch reserved for exact published-only closu
 	assert.equal(queue.reviewRound(batch.id),0);
 	assert.equal(queue.active(),undefined);
 });
+
+test("withdrawn and archived integration members cannot become active again", (t) => {
+	for (const name of ["continuous_task_withdrawals","continuous_task_archive"]) {
+		const db = new DatabaseSync(":memory:");
+		t.after(() => db.close());
+		const queue = new IntegrationQueue(db);
+		queue.ready(head(92));
+		const batch = queue.claim()!;
+		queue.finish(batch.id,"failed");
+		db.exec(`CREATE TABLE ${name}(issue INTEGER NOT NULL)`);
+		db.prepare(`INSERT INTO ${name} VALUES(?)`).run(92);
+		assert.throws(()=>queue.retryFailed(batch.id,"operator","retry"),/withdrawn or archived/);
+		assert.equal(queue.reviewRound(batch.id),0);
+		assert.equal(queue.active(),undefined);
+	}
+});
