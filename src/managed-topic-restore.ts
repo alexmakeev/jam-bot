@@ -465,8 +465,9 @@ async function verifyWithdrawnUnpublished(
 			const completion = marks.find(m=>m.session_state==="completed-published-closure");
 			const anchor = marks.find(m=>m.session_state==="closing-published-closure");
 			const owner = assisted.actor.login+":"+assisted.actor.id+":"+assisted.actor.comment;
-			const anchorId = String(anchor?.decision).split(":").at(-1)!;
-			if (assisted.subject.batch!==id || assisted.subject.revision!==publication.sha ||
+			const anchorId = String(anchor?.decision).slice((id+":"+assisted.digest+":").length);
+			const originalCard = db.prepare("SELECT delivery FROM intake WHERE issue=? AND action='task'").get(members[0]!.issue!);
+			if (members.length!==1 || originalCard?.delivery!==assisted.subject.delivery || assisted.subject.batch!==id || assisted.subject.revision!==publication.sha ||
 				served.subject!==assisted.digest || served.main!==publication.sha ||
 				failure.published!==true || await sha256(join(directory,path+"failure.json"))!==assisted.subject.files.failure ||
 				marks.length!==3 || new Set(marks.map(mark=>mark.session_state)).size!==3 ||
