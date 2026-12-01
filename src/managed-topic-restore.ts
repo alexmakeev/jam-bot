@@ -450,7 +450,7 @@ async function verifyWithdrawnUnpublished(
 			reply.ok!==true || reply.uncertain || reply.value?.sha!==publication.sha ||
 			reply.value.artifact?.digest!==publication.artifact.digest || reply.value.artifact.tree!==publication.artifact.tree)
 			throw Error("Archived publication lacks its original definite broker reply");
-		const marks = db.prepare(`SELECT decision,operator,session_state FROM resolutions WHERE substr(decision,1,36)=?
+		const marks = db.prepare(`SELECT delivery,decision,operator,session_state FROM resolutions WHERE substr(decision,1,36)=?
 			AND session_state IN ('verified-published-closure','closing-published-closure','completed-published-closure')`).all(id);
 		const hasAssisted = !await absent(join(directory,path+"assisted-closure.json")) ||
 			!await absent(join(directory,path+"assisted-served-evidence.json")) || marks.length>0;
@@ -458,22 +458,26 @@ async function verifyWithdrawnUnpublished(
 			if (!await absent(join(directory,path+"dev-activated.json")))
 				throw Error("Archived publication has conflicting ordinary and assisted proof");
 			const assisted = await read<{digest:string;actor:{id:number;login:string;comment:number};
-				subject:{batch:string;revision:string;files:{failure:string}}}>(path+"assisted-closure.json");
+				subject:{batch:string;delivery:string;revision:string;files:{failure:string}}}>(path+"assisted-closure.json");
 			const served = await read<{subject:string;main:string}>(path+"assisted-served-evidence.json");
 			const failure = await read<{published:boolean}>(path+"failure.json");
 			const admission = marks.find(m=>m.session_state==="verified-published-closure");
 			const completion = marks.find(m=>m.session_state==="completed-published-closure");
 			const anchor = marks.find(m=>m.session_state==="closing-published-closure");
 			const owner = assisted.actor.login+":"+assisted.actor.id+":"+assisted.actor.comment;
+			const anchorId = String(anchor?.decision).split(":").at(-1)!;
 			if (assisted.subject.batch!==id || assisted.subject.revision!==publication.sha ||
 				served.subject!==assisted.digest || served.main!==publication.sha ||
 				failure.published!==true || await sha256(join(directory,path+"failure.json"))!==assisted.subject.files.failure ||
 				marks.length!==3 || new Set(marks.map(mark=>mark.session_state)).size!==3 ||
 				!admission || admission.decision!==completion?.decision ||
 				admission.decision!==id+":"+assisted.digest+":"+terminalTaskReceipt(JSON.stringify(served)) ||
-				marks.some(mark=>mark.operator!==owner || !String(mark.decision).startsWith(id+":"+assisted.digest+":")) ||
-				!z.int().nonnegative().safeParse(Number(String(anchor?.decision).split(":").at(-1))).success)
+				marks.some(mark=>mark.delivery!==assisted.subject.delivery || mark.operator!==owner ||
+					!String(mark.decision).startsWith(id+":"+assisted.digest+":")) ||
+				!/^(0|[1-9]\d*)$/.test(anchorId) || !Number.isSafeInteger(Number(anchorId)))
 				throw Error("Assisted archived publication lacks its exact settlement");
+			evidence.push("assisted:"+id+":"+terminalTaskReceipt(JSON.stringify(
+				marks.map(mark=>[mark.delivery,mark.operator,mark.decision,mark.session_state]).sort())));
 		} else {
 			const activation = await read<{sha:string;digest:string;proof:{version:number;batch:string;generation:number;
 				sha:string;artifact:{tree:string;digest:string};target:string;evidence:{served:string}}}>(path+"dev-activated.json");
