@@ -2771,8 +2771,9 @@ export async function completeTestedIntegration(
 			throw Error("Saved closure belongs to a different checked result");
 		if (!existing)
 			await completeCard(topic, e.issue, confirmed, resultKey ?? integrated,
-				completion && (()=>completion.beforePatch(e.issue)));
-		await completion?.afterClose(e.issue);
+				completion && {beforePatch:()=>completion.beforePatch(e.issue),verifyClosed:()=>completion.afterClose(e.issue)});
+		else
+			await completion?.afterClose(e.issue);
 		const closure = {issue:e.issue,head:e.sha,dev:revision,verifiedAt:new Date().toISOString()};
 		if (completion) {
 			await claimJson(closurePath,closure);

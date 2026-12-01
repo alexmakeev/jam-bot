@@ -29,6 +29,7 @@ const hostModules = [
   "vsemu-candidate-browser.mjs",
   "vsemu-dev-activation.mjs",
   "vsemu-dev-server.mjs",
+  "vsemu-published-closure.mjs",
   "vsemu-source-check.mjs",
   "vsemu-unit-tests.mjs",
   "vsemu-validation.mjs",
