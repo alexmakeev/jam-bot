@@ -9,6 +9,7 @@ export interface TopicRuntime {
 	topic: Topic;
 	state: string;
 	journal: Journal;
+	admissionAllowed?: () => boolean;
 	structuredSandbox?: true;
 	structuredTest?: import("./structured-test-admission.js").StructuredTestAdmission;
 	devLeo?: import("./dev-structured-stage.js").DevBinding;
@@ -88,6 +89,12 @@ export async function openTopic(
 	const journal = new Journal(join(state, "intake.sqlite"));
 	try {
 		const route = { topic, state, journal };
+		if (topic.repoId===1448506403 && topic.repository==="alexmakeev/vsemu-ru") {
+			const {preflightVsemuDraftStart}=await import("./vsemu-draft-successor.js");
+			await preflightVsemuDraftStart(topic,state,journal);
+			const {requireSettledPublishedClosure}=await import("./vsemu-published-closure.js");
+			requireSettledPublishedClosure(journal);
+		}
 		journal.start(topic);
 		return route;
 	} catch (error) {

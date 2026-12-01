@@ -4,6 +4,7 @@ import { join } from "node:path";
 import MarkdownIt from "markdown-it";
 import { z } from "zod";
 import { claimJson, readJson } from "./storage.js";
+import { vsemuRecipe, vsemuTestPath } from "./vsemu-validation.js";
 import type { TaskApproval } from "./task-approval.js";
 
 const checks = {
@@ -15,6 +16,11 @@ const checks = {
 		"Run the full configured static and unit checks on the implementation and the same regression tests before implementation consultation.",
 	"combined-green":
 		"Validate the exact combined candidate with the configured static and unit suite.",
+	"browser-vsemu": "Run the complete lesson, quiz and persistence checks in Chromium on the exact immutable Vue artifact.",
+	"browser-vsemu-catalog":
+		"Verify the approved Home and Family catalog flow in Chromium on the exact integrated candidate before publication.",
+	"deployed-vsemu-catalog":
+		"Verify the exact served Docker Dev artifact and approved catalog flow after confirmed publication and before completion.",
 	"browser-sum":
 		"Run the configured sum calculator Chromium smoke suite on the exact combined candidate.",
 	"browser-calculator":
@@ -43,8 +49,9 @@ const recipeSchema = z
 	.strictObject({
 		version: z.literal(1),
 		issue: z.int().positive(),
-		recipe: z.enum(["node-strip", "typescript-build", "typescript-compiled"]),
+		recipe: z.enum(["node-strip", "typescript-build", "typescript-compiled", vsemuRecipe]),
 		identity: hash,
+		capability: hash.optional(),
 		publicationScope: z.literal("dev-only").optional(),
 		checks: z.array(check).min(4).max(12),
 	})
@@ -53,6 +60,13 @@ const recipeSchema = z
 			new Set(value.checks).size === value.checks.length &&
 			required.every((item) => value.checks.includes(item)),
 		"Missing or repeated recipe checks",
+	)
+	.refine(
+		({ recipe, checks, capability }) =>
+			(!capability && !checks.some((id) => id === "browser-vsemu-catalog" || id === "deployed-vsemu-catalog")) ||
+			(recipe === vsemuRecipe && checks.includes("browser-vsemu") &&
+				Boolean(capability) && checks.includes("browser-vsemu-catalog") && checks.includes("deployed-vsemu-catalog")),
+		"Vsemu catalog candidate and deployed checks require the complete Vsemu recipe",
 	)
 	.refine(
 		(value) =>
@@ -94,6 +108,59 @@ const proposalSchema = z.strictObject({
 });
 
 export type DevelopmentContract = z.infer<typeof contractSchema>;
+type CatalogCheck = "browser-vsemu-catalog" | "deployed-vsemu-catalog";
+export type CatalogCoverage = { requirement: string; check: CatalogCheck };
+
+export function verifyCatalogDraftSuccessor(
+	original: DevelopmentContract,
+	successor: DevelopmentContract,
+	approval: TaskApproval,
+	originalDraft: string,
+	mapping: readonly CatalogCoverage[],
+) {
+	const previous = contractSchema.parse(original);
+	const next = contractSchema.parse(successor);
+	const added = ["browser-vsemu-catalog", "deployed-vsemu-catalog"] as const;
+	if (
+		previous.recipe.recipe !== vsemuRecipe || next.recipe.recipe !== vsemuRecipe ||
+		previous.recipe.capability || !next.recipe.capability ||
+		previous.recipe.identity === next.recipe.identity ||
+		previous.recipe.issue !== next.recipe.issue ||
+		previous.base !== next.base || previous.approval !== next.approval ||
+		next.approval !== digest(JSON.stringify(approval)) ||
+		JSON.stringify([previous.files, previous.tests]) !== JSON.stringify([next.files, next.tests]) ||
+		JSON.stringify(next.recipe.checks) !== JSON.stringify([...previous.recipe.checks, ...added])
+	)
+		throw Error("Vsemu proof successor changed the original task, scope or check order");
+	const draft = proposalSchema.parse(JSON.parse(originalDraft));
+	const approved = (requirement: string) => approval.title.includes(requirement) || approval.body.includes(requirement);
+	if (!draft.unsupported.length || mapping.length>12 || mapping.some(({requirement,check}) =>
+		!approved(requirement) || !added.includes(check) ||
+		!draft.unsupported.some(prior=>prior.requirement===requirement)) ||
+		new Set(mapping.map(item=>JSON.stringify([item.requirement,item.check]))).size !== mapping.length ||
+		!added.every(check=>mapping.some(item=>item.check===check)) ||
+		!draft.unsupported.every(prior=>mapping.some(item=>item.requirement===prior.requirement)))
+		throw Error("Vsemu successor must map every original unsupported approved requirement");
+	return draft;
+}
+
+export function verifyCatalogSuccessorProposal(
+	original: DevelopmentContract,
+	successor: DevelopmentContract,
+	approval: TaskApproval,
+	originalDraft: string,
+	mapping: readonly CatalogCoverage[],
+	output: string,
+) {
+	const draft = verifyCatalogDraftSuccessor(original,successor,approval,originalDraft,mapping);
+	const next = proposalSchema.parse(JSON.parse(output));
+	const covers = ({requirement,check}:{requirement:string;check:keyof typeof checks}) =>
+		next.coverage.some(entry=>entry.requirement===requirement && entry.checks.includes(check));
+	if (!mapping.every(covers) || !draft.coverage.every(entry=>
+		entry.checks.every(check=>covers({requirement:entry.requirement,check}))))
+		throw Error("Vsemu successor proposal omitted original or newly authorized evidence");
+	return renderDevelopmentSpecification(successor,approval,output);
+}
 export const isUnitTest = (path: string) =>
 	/^(?:test|tests)\/.*\.test\.[cm]?[jt]s$/.test(path);
 export function developmentContract(
@@ -110,7 +177,8 @@ export function developmentContract(
 		approval: digest(JSON.stringify(approval)),
 		base,
 		files,
-		tests: files.filter((path) => isUnitTest(path) && path.startsWith(folder)),
+		tests: files.filter(configured.recipe === vsemuRecipe
+			? vsemuTestPath : path => isUnitTest(path) && path.startsWith(folder)),
 		recipe: configured,
 	});
 	if (contract.recipe.issue !== issue)
@@ -351,6 +419,11 @@ export function renderDevelopmentSpecification(
 				.map((entry) => entry.requirement + "\n" + entry.reason)
 				.join("\n\n"),
 		);
+	for (const id of ["browser-vsemu-catalog", "deployed-vsemu-catalog"] as const) {
+		if (contract.recipe.checks.includes(id) &&
+			!proposal.coverage.some((entry) => entry.checks.includes(id)))
+			throw Error("Specification must map approved requirements to " + id);
+	}
 	const sections = [
 		"## Approved task",
 		literal(approval.title + "\n\n" + approval.body),

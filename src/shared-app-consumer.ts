@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { sharedAuthorityClient } from "./shared-app-authority-http.js";
 import { repositoryScope } from "./shared-app-owner.js";
+import { profileKinds } from "./profile-card.js";
 import { receiverWakeClient } from "./shared-app-wake.js";
 
 const issuePin = z.strictObject({
@@ -19,6 +20,18 @@ const consumerConfig = z.strictObject({
 	botSlug: z.string().regex(/^[a-zA-Z0-9-]+$/),
 	accountLogin: z.string().regex(/^[a-zA-Z0-9-]+$/),
 	spoolWakeOrigin: z.url().optional(),
+	continuous: z.strictObject({
+		targetBranch: z.literal("main"),
+		defaultClass: z.enum(profileKinds),
+		history: z.array(issuePin.extend({
+			delivery: z.uuid(),
+			generation: z.int().positive(),
+			receiptSha: z.string().regex(/^[a-f0-9]{64}$/),
+		})).refine(pins =>
+			new Set(pins.map(pin => pin.number)).size === pins.length &&
+			new Set(pins.map(pin => pin.issueId)).size === pins.length &&
+			new Set(pins.map(pin => pin.delivery)).size === pins.length),
+	}).optional(),
 	pilot: issuePin.optional(),
 	cohort: z.array(issuePin).min(2).max(3).refine(pins =>
 		new Set(pins.map(pin => pin.number)).size === pins.length &&
@@ -42,7 +55,9 @@ function load(file: string) {
 	if (byId.size !== config.repositories.length || byName.size !== config.repositories.length ||
 		config.repositories.some(repo => repo.name.split("/")[0] !== config.accountLogin))
 		throw Error("Invalid shared App consumer bindings");
-	if ((config.pilot && config.cohort) || ((config.pilot || config.cohort) && config.repositories.length !== 1)) throw Error("Execution pilot requires one repository");
+	const modes = [config.pilot, config.cohort, config.continuous].filter(Boolean);
+	if (modes.length > 1 || (modes.length === 1 && config.repositories.length !== 1))
+		throw Error("Execution enrollment requires one repository and one mode");
 	const token = readFileSync(config.authorityTokenFile, "utf8").trim();
 	const forwardingKey = readFileSync(config.forwardingKeyFile, "utf8").trim();
 	if (forwardingKey.length < 32 || forwardingKey === token) throw Error("Invalid peer forwarding key");

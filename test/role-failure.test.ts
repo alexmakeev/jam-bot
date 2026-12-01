@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { publishRoleFailure, RoleStageFailure } from "../src/role-failure.js";
 import { checkpointRole } from "../src/role-checkpoint.js";
 import { stageRefused } from "../src/native-teammate.js";
+import { atomicJson } from "../src/storage.js";
+import { fingerprint } from "../src/work-progress.js";
 
 const topic = {
 	repository: "owner/repo",
@@ -20,6 +22,30 @@ const topic = {
 	installation: 11,
 	cwd: "/unused",
 };
+
+test("observation-only recovery finalizes the exact native attempt and never dispatches a replacement", async t=>{
+	const state=await mkdtemp(join(tmpdir(),"jam-observe-only-"));
+	t.after(()=>rm(state,{recursive:true,force:true}));
+	const challenge="ddf6fe00-d5cd-4a4c-9475-e65344ed317d";
+	const job={state,cwd:state,session:"lead",issue:4,role:"architect" as const,input:"exact draft",
+		signal:new AbortController().signal};
+	const path=join(state,"assignments","4","roles","architect-"+fingerprint(job.input)+".json");
+	const prior={version:2,session:job.session,input:job.input,attempt:1,challenge,startedAt:Date.now()};
+	const run=async()=>{throw Error("must never dispatch");};
+	await assert.rejects(checkpointRole(job,"preserve original",run,async()=>({}),false,challenge),
+		/exact original native attempt/);
+	await atomicJson(path,prior);
+	const bytes=await readFile(path,"utf8");
+	await assert.rejects(checkpointRole(job,"preserve original",run,async()=>({}),false,challenge),/no verified original receipt/);
+	await assert.rejects(checkpointRole(job,"preserve original",run,async()=>({refused:true}),false,challenge),/refused/);
+	assert.equal(await readFile(path,"utf8"),bytes);
+	const receipt={developer:"native",nativeMember:"architect@team",backend:"in-process",team:"team",output:"original draft"};
+	assert.equal((await checkpointRole(job,"preserve original",run,async()=>({receipt}),false,challenge)).output,receipt.output);
+	const {receipt:saved,completedAt,...predecessor}=JSON.parse(await readFile(path,"utf8"));
+	assert.equal(JSON.stringify(predecessor,null,2)+"\n",bytes);
+	assert.deepEqual(saved,receipt);
+	assert.ok(completedAt>=prior.startedAt);
+});
 
 test("refusal detection accepts a complete final row without newline and ignores an in-flight final row", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "refusal-final-row-"));

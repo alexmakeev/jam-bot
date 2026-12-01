@@ -160,6 +160,7 @@ export async function completeCard(
 	issue: number,
 	summary: string,
 	existingResult?: string,
+	recovery?: {beforePatch: () => Promise<void>; verifyClosed: () => Promise<void>},
 ) {
 	const api = await issueClient(topic.repository, topic.installation);
 	const path = "/issues/" + issue;
@@ -184,11 +185,14 @@ export async function completeCard(
 			issue,
 			issueComment("completion", summary),
 		);
-	if ((await api(path)).state !== "closed")
+	if ((await api(path)).state !== "closed") {
+		await recovery?.beforePatch();
 		await api(path, "PATCH", { state: "closed", state_reason: "completed" });
+	}
 	const closed = await api(path);
 	if (closed.state !== "closed" || closed.state_reason !== "completed")
 		throw Error("Issue closure requires reconciliation");
+	await recovery?.verifyClosed();
 	const labels: { name: string }[] = await api(path + "/labels?per_page=100");
 	for (const label of labels.filter((label) =>
 		progressLabels.has(label.name),

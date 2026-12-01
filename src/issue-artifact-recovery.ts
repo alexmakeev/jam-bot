@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { issueClient, publisherIdentity } from "./github-app.js";
+import { appReader, issueClient, publisherIdentity } from "./github-app.js";
 import { digestOf } from "./specification-upload.js";
 import type { Topic } from "./intake-journal.js";
 
@@ -63,6 +63,7 @@ export async function reconcileIssueArtifacts(
 	topic: Topic,
 	issue: number,
 	requireSettled = false,
+	readOnly = false,
 ) {
 	const file = join(state, "specifications.sqlite");
 	if (!existsSync(file)) return [];
@@ -94,7 +95,10 @@ export async function reconcileIssueArtifacts(
 	}
 	if (!expected.length) return [];
 	const [api, bot] = await Promise.all([
-		issueClient(topic.repository, topic.installation),
+		readOnly
+			? appReader(topic.repository,String(topic.installation)).then(read =>
+				(suffix: string) => read("repos/" + topic.repository + suffix))
+			: issueClient(topic.repository, topic.installation),
 		publisherIdentity(topic.repository, topic.installation),
 	]);
 	if ((await api("")).id !== topic.repoId)

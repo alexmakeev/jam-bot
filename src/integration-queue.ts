@@ -200,6 +200,10 @@ export class IntegrationQueue {
 		if (!operator.trim() || !reason.trim())
 			throw new Error("Integration retry requires an operator and reason");
 		this.write(() => {
+			if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='resolutions'").get() &&
+				this.db.prepare(`SELECT 1 FROM resolutions WHERE session_state='verified-published-closure'
+					AND substr(decision,1,36)=?`).get(id))
+				throw Error("Published-only completion requires its original stopped-owner decision");
 			const previous = this.db
 				.prepare("SELECT state FROM integration_batches WHERE id=?")
 				.get(id);
@@ -208,6 +212,12 @@ export class IntegrationQueue {
 			const members = this.db
 				.prepare("SELECT issue,sha FROM integration_members WHERE batch=?")
 				.all(id);
+			const table = (name: string) => this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name=?").get(name);
+			if (members.some(({issue}) => (
+				table("continuous_task_withdrawals") && this.db.prepare("SELECT 1 FROM continuous_task_withdrawals WHERE issue=?").get(issue!)
+			) || (
+				table("continuous_task_archive") && this.db.prepare("SELECT 1 FROM continuous_task_archive WHERE issue=?").get(issue!)
+			))) throw Error("A withdrawn or archived integration member cannot be retried");
 			if (
 				!members.length ||
 				members.some((m) => {

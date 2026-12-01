@@ -2,29 +2,58 @@ import { createHash } from "node:crypto";
 import {readProjectSource} from './runtime/project-values-reader.js';
 import {prepareIntegrationPr,verifyIntegrationPr,confirmIntegrationPublication} from './integration-pr.mjs';
 import {fetchValidationBase,overlayRedTests,verifyCandidateScope} from './git-scope.mjs';
-// Local dev publisher for explicitly selected repositories. The service only exchanges Git bundles.
+// Local development publisher for explicitly selected repositories. The service only exchanges Git bundles.
 import {consultAll,selectedConsultants,consultantProfiles} from './consultants.mjs';
 import {consultantWorkspace} from './consultant-workspace.mjs';
 import {recoverValidation} from './validation-recovery.mjs';
+import {vsemuSeedLimit,withReceiverExchangeOutputs} from './receiver-exchange.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {calculatorRepo,queueCalculator,reconcileCalculator,sandboxRepo,queueSandbox,reconcileSandbox} from './calculator-deployment.mjs';
-import {allowsCohortRequest,developmentRecipe,developmentRecipePredecessor,projectRecipes,scopedIssueCohort,testCandidate} from './profile-recipes.mjs';
+import {allowsCohortRequest,developmentRecipe,developmentRecipePredecessor,projectRecipes,scopedIssueCohort,testCandidate,vsemuCatalogRequired} from './profile-recipes.mjs';
 import { brokerFiles } from './runtime/broker-approval.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, readFile, readdir, realpath, lstat, rename, rm, rmdir, writeFile, mkdtemp, copyFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const run = promisify(execFile);
 const root = await realpath(process.argv[2]);
-const config = JSON.parse(await readFile(process.argv[3], 'utf8'));
+const configurationPath = await realpath(process.argv[3]);
+const config = JSON.parse(await readFile(configurationPath, 'utf8'));
 const projects = projectRecipes(config);
 const ciPublisher = config.ciPublisher;
 if (config.scopedPublisher && ciPublisher) throw Error('Publisher authority has two modes');
 const scopedPublisher = config.scopedPublisher ?? ciPublisher;
 const scopedProject = scopedPublisher && projects[scopedPublisher.scope?.repo];
+const vsemuProfile = scopedProject?.recipe === 'vsemu-vue-site-v1';
+const continuous = scopedPublisher?.continuous;
+const otherReceiver = continuous?.trustedReceiverUid!==undefined && continuous.trustedReceiverUid!==process.getuid?.();
+if (continuous !== undefined) {
+  const configInfo = await lstat(configurationPath);
+  if (!continuous || Object.keys(continuous).some(key=>!['server','defaultClass','journalPath','trustedReceiverUid','trustedReceiverGid'].includes(key)) ||
+      (continuous.trustedReceiverUid!==undefined && (!Number.isSafeInteger(continuous.trustedReceiverUid) || continuous.trustedReceiverUid<0)) ||
+      (continuous.trustedReceiverGid!==undefined && (continuous.trustedReceiverUid===undefined ||
+        !Number.isInteger(continuous.trustedReceiverGid) || continuous.trustedReceiverGid<1 || continuous.trustedReceiverGid>=2**32-1)) ||
+      (otherReceiver && (process.platform!=='linux' || process.getuid?.()!==0 || continuous.trustedReceiverGid===undefined)) ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(continuous.server ?? '') ||
+      !['assignment','consultation','development'].includes(continuous.defaultClass) ||
+      typeof continuous.journalPath !== 'string' || !isAbsolute(continuous.journalPath) ||
+      configInfo.uid !== process.getuid?.() || !configInfo.isFile() || configInfo.nlink !== 1 || (configInfo.mode & 0o022) ||
+      ciPublisher || scopedPublisher.targetBranch !== 'main' || !scopedPublisher.appCredential ||
+      scopedProject?.controlledIssue !== undefined || scopedProject?.controlledIssueId !== undefined ||
+      scopedProject?.controlledCohort !== undefined || scopedProject?.releaseProfile?.profileRef !== 'main')
+    throw Error('Invalid continuous Task publisher enrollment');
+  if ([continuous.journalPath,dirname(configurationPath)].some(path=>!relative(root,path).startsWith('../')))
+    throw Error('Continuous Task authority must be outside the request exchange');
+}
+if (Object.values(projects).some(project=>project.recipe==='vsemu-vue-site-v1') && (!vsemuProfile || !continuous))
+  throw Error('Vsemu validation requires its explicit continuous App publisher');
+const receiverOutput = (dir,action) => otherReceiver
+  ? withReceiverExchangeOutputs({root,dir,uid:continuous.trustedReceiverUid,gid:continuous.trustedReceiverGid,seedLimit:vsemuProfile?vsemuSeedLimit:undefined},action)
+  : action(undefined);
+const vsemuPolicy = vsemuProfile && await import('./runtime/vsemu-validation.js');
 const testEnrollment = ciPublisher && await (async()=>{
   if (typeof ciPublisher.enrollmentFile !== 'string' || !ciPublisher.enrollmentFile.startsWith('/') ||
       await realpath(ciPublisher.enrollmentFile) !== ciPublisher.enrollmentFile)
@@ -55,7 +84,7 @@ if (ciPublisher && (ciPublisher.appCredential || ciPublisher.scope?.repo !== 'al
   throw Error('Invalid isolated Test publisher scope');
 if (scopedPublisher && ((!ciPublisher && !scopedPublisher.appCredential) || Object.keys(projects).length !== 1 || !scopedProject ||
   scopedProject.releaseProfile?.repoId !== scopedPublisher.scope?.repoId ||
-  (!cohort && (!Number.isSafeInteger(scopedProject.controlledIssue) || scopedProject.controlledIssue < 1)) ||
+  (!continuous && !cohort && (!Number.isSafeInteger(scopedProject.controlledIssue) || scopedProject.controlledIssue < 1)) ||
   scopedProject.autoDeployCalculator || scopedProject.autoDeploySum ||
   Object.keys(config.profileReaders ?? {}).length))
   throw Error('Invalid scoped publisher project');
@@ -68,9 +97,23 @@ for (const project of Object.values(projects)) {
     throw Error('Mac CI advisers cannot serve another publisher profile');
   }
 }
+const continuousScope = continuous && {
+  server: continuous.server,
+  app: scopedPublisher.appCredential.reference.app, account: scopedPublisher.appCredential.reference.account,
+  installation: scopedPublisher.appCredential.reference.installation, generation: scopedPublisher.appCredential.reference.generation,
+  repoId: scopedPublisher.scope.repoId, repository: scopedPublisher.scope.repo, targetBranch:scopedPublisher.targetBranch,
+  defaultClass: continuous.defaultClass,
+};
+const continuousLedger = continuous && await import('./runtime/continuous-task-ledger.js');
+const verifyLedger = continuousLedger && continuousLedger.verifyContinuousTaskLedger;
+const ledger = verifyLedger && ((path,scope,cards,purpose,operation)=>
+  verifyLedger(path,scope,cards,purpose,operation,continuous.trustedReceiverUid));
+if (ledger) ledger(continuous.journalPath,continuousScope,[],'authorize');
 const scopedTransport = scopedPublisher
   ? await (await import('../ci-onboarding/publisher-transport.mjs')).openCiPublisher(scopedPublisher)
   : undefined;
+const targetBranch = scopedTransport?.targetBranch ?? 'dev';
+const targetRef = 'refs/heads/' + targetBranch;
 const ownRepository = 'alexmakeev/jam-bot';
 const ownProject = projects[ownRepository];
 const transitionPath = ownProject?.ownPilotTransitionFile;
@@ -122,6 +165,15 @@ const prApi=scopedTransport?.api ?? (async(path,method='GET',body)=>{
   return JSON.parse(output);
 });
 
+async function migrationBlocked(repo){
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split('/').some(part=>part==='.' || part==='..'))
+    throw Error('Invalid publisher repository');
+  try { await lstat(join(root,'migration-holds',repo.toLowerCase())); return true; }
+  catch(error){if(error.code==='ENOENT')return false;throw error;}
+}
+async function requireUnheld(repo){
+  if(await migrationBlocked(repo)) throw Error('Repository is held for migration');
+}
 async function revoked(repo){
   try{await lstat(join(root,'revoked',repo.toLowerCase()));return true;}catch(error){if(error.code==='ENOENT')return false;throw error;}
 }
@@ -129,8 +181,15 @@ async function regular(path,limit) {
   const st=await lstat(path);
   if (!st.isFile() || st.nlink!==1 || st.size>limit) throw Error('Invalid broker input file');
 }
-async function authorizedFiles(req){
+async function candidateBundle(dir,output) {
+  if (output) return output.candidate();
+  const path=join(dir,'candidate.bundle');
+  await regular(path,32*1024*1024);
+  return path;
+}
+async function authorizedFiles(req,recovery=false){
   if (!Array.isArray(req.cards)||req.cards.length<1||req.cards.length>15) throw Error('Invalid work cards');
+  if (ledger) ledger(continuous.journalPath,continuousScope,req.cards,recovery?'recover':'operation',req);
   const allowed=new Set();
   for(const card of req.cards){
     if(!Number.isSafeInteger(card.issue)||card.issue<1)throw Error('Invalid issue');
@@ -140,15 +199,95 @@ async function authorizedFiles(req){
       throw Error('Trusted Development recipe differs from the approved specification contract');
     const base='repos/'+req.repo;
     const issue=await gh(base+'/issues/'+card.issue);
+    const catalog=projects[req.repo].vsemuCatalogCard;
+    if (catalog?.number===card.issue && issue.id!==catalog.issueId)
+      throw Error('The Vsemu catalog acceptance issue identity changed');
     if (cohort && cohort.get(card.issue) !== issue.id) throw Error('Scoped cohort issue identity changed');
     if (testEnrollment && (testEnrollment.issueId !== issue.id ||
       createHash('sha256').update(JSON.stringify([issue.title, issue.body??''])).digest('hex') !== testEnrollment.content))
       throw Error('Isolated Test issue identity or content changed');
     if(transition && req.repo===ownRepository && issue.id!==transition.issueId)throw Error('Own pilot issue identity changed');
-    const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'));
-    for(const path of paths)allowed.add(path);
+    const paths=await brokerFiles(card.issue,issue,card.approval,login=>gh(base+'/collaborators/'+encodeURIComponent(login)+'/permission'),
+      continuous ? {defaultClass:continuous.defaultClass,recovery} : undefined);
+    for(const path of paths) {
+      if (vsemuProfile && (/^deploy\//.test(path) || ["scripts/publish.py","scripts/clear_cache.py"].includes(path)))
+        throw Error("Deployment control requires a separate release operation");
+      allowed.add(path);
+    }
   }
+  if (ledger) ledger(continuous.journalPath,continuousScope,req.cards,recovery?'recover':'operation',req);
   return allowed;
+}
+
+async function reconcileContinuousPublication(req) {
+  await authorizedFiles(req,true);
+  await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
+  const artifact = vsemuProfile
+    ? await (await import('./vsemu-validation.mjs')).confirmedVsemuArtifact(scopedProject,req.sha,req.artifact)
+    : undefined;
+  return {sha:req.sha,alreadyPublished:true,awaitDeployment:false,...(artifact?{artifact}:{})};
+}
+
+async function activateConfirmedVsemuDev(req) {
+  if (!vsemuProfile || !scopedProject.vsemuDevRoot || targetBranch!=='main' || !sha(req.sha))
+    throw Error('Vsemu Dev activation requires its dedicated installed main publisher');
+  const directory=scopedProject.vsemuDevRoot;
+  const artifactRoot=scopedProject.vsemuArtifactRoot;
+  if (![root,artifactRoot,dirname(continuous.journalPath)].every(path=>
+      relative(path,directory).startsWith('../') && relative(directory,path).startsWith('../')))
+    throw Error('Vsemu Dev root must be separate from exchange, receiver state and build cache');
+  const readPublished = async () => {
+    await authorizedFiles(req,true);
+    const batch=ledger(continuous.journalPath,continuousScope,req.cards,'activate',req);
+    if (typeof batch!=='string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(batch))
+      throw Error('Vsemu Dev activation requires the original integration batch');
+    const receipt=join(dirname(continuous.journalPath),'integration',batch,'published.json');
+    if (await realpath(receipt)!==receipt) throw Error('Unsafe Vsemu publication receipt');
+    await regular(receipt,256*1024);
+    const info=await lstat(receipt);
+    const receiverUid=continuous.trustedReceiverUid ?? process.getuid?.();
+    const parents=await Promise.all([lstat(dirname(receipt)),lstat(dirname(dirname(receipt)))]);
+    if (info.uid!==receiverUid || (info.mode & 0o022) ||
+        parents.some(parent=>!parent.isDirectory() || parent.uid!==receiverUid || (parent.mode & 0o022)))
+      throw Error('Unsafe Vsemu publication receipt');
+    const publication=JSON.parse(await readFile(receipt,'utf8'));
+    if (publication.sha!==req.sha || publication.artifact?.digest!==req.artifact?.digest ||
+        publication.artifact?.tree!==req.artifact?.tree)
+      throw Error('Vsemu Dev activation differs from the durable publication receipt');
+    await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch,requireCurrent:true});
+    // The PR lookup may outlast a ref move. Read the pinned ref again before the local switch.
+    const ref=await gh('repos/'+req.repo+'/git/ref/heads/'+targetBranch);
+    if (ref.object?.sha!==req.sha) throw Error('Vsemu Dev activation requires the current confirmed main revision');
+    await requireUnheld(req.repo);
+    if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+    ledger(continuous.journalPath,continuousScope,req.cards,'activate',req);
+    return {...publication,batch};
+  };
+  const {activateVsemuDev,activateAndProveVsemuDev,requireVsemuDevLock}=await import('./vsemu-dev-activation.mjs');
+  await requireVsemuDevLock(directory);
+  const activation={directory,artifactRoot,devOwnerUid:scopedProject.vsemuDevOwnerUid,
+    publication:{sha:req.sha,artifact:req.artifact},readPublished};
+  const catalog=vsemuCatalogRequired(scopedProject,req.cards.map(card=>card.issue));
+  const verifyOnly=req.action==='verify-vsemu-dev';
+  if (verifyOnly && !catalog) throw Error("No Vsemu catalog verification was authorized");
+  let devActivation;
+  if (catalog) {
+    const {proveVsemuServedDev,VsemuDevProofFailure}=await import('./vsemu-validation.mjs');
+    const {batch}=await readPublished();
+    try {
+      devActivation=await activateAndProveVsemuDev({...activation,batch,generation:continuousScope.generation,
+        capability:scopedProject.vsemuCatalogCard.capability,verifyOnly,
+        prove:(folder,manifest)=>proveVsemuServedDev(folder,manifest,scopedProject.image,
+          'jam-vsemu-browser-'+batch.replaceAll('-','').slice(0,20))});
+    } catch (error) {
+      if (error instanceof VsemuDevProofFailure)
+        throw Error('Vsemu Dev verification hold: '+error.message);
+      throw error;
+    }
+  } else {
+    devActivation=await activateVsemuDev(activation);
+  }
+  return {sha:req.sha,artifact:req.artifact,devActivation};
 }
 
 function requiresLiveAcceptance(req){
@@ -164,16 +303,25 @@ function testRequestAllowed(req){
       req.cards[0]?.issue === scopedProject.controlledIssue)));
 }
 
-async function execute(dir) {
+async function requestFrom(dir,output) {
+  if (output) return output.request();
   await regular(join(dir,'request.json'),3*1024*1024);
-  const req=JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
+  return JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
+}
+async function execute(dir,output) {
+  const req=await requestFrom(dir,output);
   if(retiredRequest(req))throw Error('Repository is retired on this publisher');
   if (scopedPublisher && req.repo !== scopedPublisher.scope.repo) throw Error('Request is outside the scoped publisher project');
   if(!ownRequestAllowed(req))throw Error('Request outside the committed own pilot');
   if (!allowsCohortRequest(cohort, req)) throw Error('Request is outside the scoped publisher cohort');
   if (!testRequestAllowed(req)) throw Error('Request is outside the Test work card');
   if (!/^[\w.-]+\/[\w.-]+$/.test(req.repo)) throw Error('Repository outside publisher scope');
+  await requireUnheld(req.repo);
   if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+  if(req.seedRecovery!==undefined){
+    if(!vsemuProfile || !continuousLedger)throw Error('Seed recovery requires its dedicated Vsemu publisher');
+    continuousLedger.verifyContinuousSeedRetry(continuous.journalPath,continuousScope,req,continuous.trustedReceiverUid);
+  }
   if(req.action==='project-profile'){
     if (!Object.hasOwn(projects,req.repo) && config.profileReaders?.[req.repo] !== req.repoId) throw Error('Repository outside profile reader scope');
     if(!Number.isSafeInteger(req.repoId)||req.repoId<=0)throw Error('Missing repository identity');
@@ -192,9 +340,19 @@ async function execute(dir) {
   if (!Object.hasOwn(projects,req.repo)) throw Error('Repository outside publisher scope');
   if(req.action==='publication-status'){
     if(!sha(req.sha))throw Error('Invalid publication revision');
+    if (continuous) return reconcileContinuousPublication(req);
     await authorizedFiles(req);
-    await confirmIntegrationPublication(req.repo,req.sha,prApi);
+    await confirmIntegrationPublication(req.repo,req.sha,prApi,{targetBranch});
     return {sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
+  }
+  if (req.action==='activate-vsemu-dev' || req.action==='verify-vsemu-dev') return activateConfirmedVsemuDev(req);
+  if (req.action==='candidate-browser') {
+    if (!vsemuProfile || !sha(req.sha) || !/^integrator-browser:[a-f0-9-]{36}:[a-f0-9-]{36}$/.test(req.scope??''))
+      throw Error('Invalid Vsemu Integrator browser request');
+    await authorizedFiles(req);
+    const {issueVsemuBrowserLease}=await import('./vsemu-browser-bridge.mjs');
+    const candidateBrowser=await issueVsemuBrowserLease({project:scopedProject,request:req});
+    return {sha:req.sha,candidateBrowser};
   }
   if(req.action==='consult'){
     if(ciPublisher && !req.workspace) throw Error('Mac CI requires a scoped consultation workspace');
@@ -205,6 +363,7 @@ async function execute(dir) {
       providers.set(event.name,event);
       const bytes=JSON.stringify({phase:req.phase,updatedAt:event.updatedAt,providers:[...providers.values()]});
       written=written.then(async()=>{
+        if (output) return output.publish('progress.json',bytes);
         await writeFile(join(dir,'progress.tmp'),bytes,{mode:0o600,flag:'wx'});
         await rename(join(dir,'progress.tmp'),join(dir,'progress.json'));
       });
@@ -212,7 +371,7 @@ async function execute(dir) {
     };
     let workspace;
     try{
-      if(req.workspace){await regular(join(dir,'candidate.bundle'),32*1024*1024);workspace=await consultantWorkspace(req,join(dir,'candidate.bundle'),git,
+      if(req.workspace){workspace=await consultantWorkspace(req,await candidateBundle(dir,output),git,
         testEnrollment?{baseline:testEnrollment.readPaths,approved}:undefined);}
       return await consultAll(selectedConsultants(projects[req.repo].consultants,req.only),req.phase,req.packet,undefined,progress,workspace);
     }finally{
@@ -224,8 +383,11 @@ async function execute(dir) {
           const identity=workspace.identities.get(entry);if(!identity)throw Error('Unregistered workspace reader');
           logs.push(JSON.stringify({reader:entry,...identity,events:text.split('\n').filter(Boolean).slice(0,2000).map(line=>JSON.parse(line))}));
         }
-        await writeFile(join(dir,'workspace-reads.jsonl'),logs.join('\n')+'\n',{mode:0o600});
-        await workspace.dispose();
+        try {
+          const bytes=logs.join('\n')+'\n';
+          if (output) await output.publish('workspace-reads.jsonl',bytes);
+          else await writeFile(join(dir,'workspace-reads.jsonl'),bytes,{mode:0o600});
+        } finally { await workspace.dispose(); }
       }
     }
   }
@@ -234,73 +396,118 @@ async function execute(dir) {
   try {
     await git(temp,['init','--bare','-q']);
     await git(temp,['remote','add','origin',url]);
-    const remote=await git(temp,['ls-remote','origin','refs/heads/dev']);
-    const dev=remote.split(/\s+/)[0] || '';
-    if((cohort || projects[req.repo].controlledIssue!==undefined) && !sha(dev))throw Error('Own-repository pilot requires an existing dev ref');
+    const remote=await git(temp,['ls-remote','origin',targetRef]);
+    const targetHead=remote.split(/\s+/)[0] || '';
+    if((scopedTransport || projects[req.repo].controlledIssue!==undefined) && !sha(targetHead))throw Error('Publisher requires an existing '+targetBranch+' ref');
     if (req.action==='seed') {
-      const source=dev?'dev':(await gh('repos/'+req.repo)).default_branch;
+      if(req.seedRecovery && targetHead!==req.expected)throw Error('Recovered seed target moved from its authorized main revision');
+      const source=targetHead?targetBranch:(await gh('repos/'+req.repo)).default_branch;
       await git(temp,['fetch','--no-tags','origin','refs/heads/'+source+':refs/heads/seed']);
+      const seedHead=await git(temp,['rev-parse','refs/heads/seed']);
+      if(req.seedRecovery && seedHead!==req.expected)throw Error('Recovered seed fetch moved from its authorized main revision');
       const bundle=join(temp,'seed.bundle');
       await git(temp,['bundle','create',bundle,'refs/heads/seed']);
-      await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
-      return {sha:await git(temp,['rev-parse','refs/heads/seed']),dev};
+      if(req.seedRecovery){
+        if((await gh('repos/'+req.repo+'/git/ref/heads/'+targetBranch)).object?.sha!==req.expected)
+          throw Error('Recovered seed target moved before handoff');
+        await requireUnheld(req.repo);
+        if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+        continuousLedger.verifyContinuousSeedRetry(continuous.journalPath,continuousScope,req,continuous.trustedReceiverUid);
+      }
+      const bundleProof=output ? await output.seed(bundle) : undefined;
+      if(!output)await copyFile(bundle,join(dir,'seed.bundle'),constants.COPYFILE_EXCL);
+      // The exchange's legacy dev field carries the target head used as the lease.
+      return {sha:seedHead,dev:targetHead,...(bundleProof?{bundle:bundleProof}:{})};
     }
     if (!['test-red','test-head','test','publish'].includes(req.action) || !sha(req.sha) || !sha(req.base) || !(req.expected===''||sha(req.expected))) throw Error('Invalid candidate');
+    if (continuous && req.action==='publish' && targetHead===req.sha)
+      return reconcileContinuousPublication(req);
     const files=await authorizedFiles(req);
-    if(req.action==='publish' && dev===req.sha) {
-      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi});
-      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi);
-      return {sha:dev,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
+    if(req.action==='publish' && targetHead===req.sha) {
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi,targetBranch,beforeWrite:()=>requireUnheld(req.repo)});
+      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi,{targetBranch});
+      return {sha:targetHead,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)};
     }
-    await fetchValidationBase(args=>git(temp,args),req,dev,async()=>(await gh('repos/'+req.repo)).default_branch);
-    const bundle=join(dir,'candidate.bundle'); await regular(bundle,32*1024*1024);
+    await fetchValidationBase(args=>git(temp,args),req,targetHead,async()=>(await gh('repos/'+req.repo)).default_branch,targetBranch);
+    const bundle=await candidateBundle(dir,output);
     await git(temp,['fetch','--no-tags',bundle,'refs/heads/export:refs/heads/candidate']);
     if(await git(temp,['rev-parse','refs/heads/candidate'])!==req.sha)throw Error('Candidate object mismatch');
     await git(temp,['merge-base','--is-ancestor',req.base,req.sha]);
-    await verifyCandidateScope(args=>git(temp,args),req,files);
+    await verifyCandidateScope(args=>git(temp,args),req,files,{regularFilesOnly:Boolean(continuous)});
     const tree=join(temp,'code');await git(temp,['worktree','add','--detach',tree,req.action==='test-red'?req.base:req.sha]);
-    if(req.action==='test-red')await overlayRedTests(args=>git(temp,args),args=>git(tree,args),req.sha);
+    if(req.action==='test-red')await overlayRedTests(args=>git(temp,args),args=>git(tree,args),req.sha,
+      vsemuPolicy?.vsemuTestPath);
     const filesForCandidate=(await git(tree,['ls-files','-z'])).split('\0').filter(Boolean);
-    const {tests,log}=await testCandidate({project:projects[req.repo],tree,files:filesForCandidate,stage:req.action,
+    const {tests,log,artifact}=await testCandidate({project:projects[req.repo],tree,files:filesForCandidate,stage:req.action,
       sha:req.sha,base:req.base,name:'jam-check-'+basename(dir),approvedIssues:req.cards.map(card=>card.issue)});
     if(req.action==='publish') {
-      await authorizedFiles(req);
+      if (vsemuProfile && (!artifact || artifact.digest!==req.artifact?.digest || artifact.tree!==req.artifact?.tree))
+        throw Error('Publication differs from the reviewed Vsemu artifact');
+      const verifyWrite = async () => {
+        await authorizedFiles(req);
+        await requireUnheld(req.repo);
+        if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
+      };
+      await verifyWrite();
       if (!scopedTransport) {
         await queueCalculator(projects[req.repo],req);
         await queueSandbox(projects[req.repo],req);
       }
       if(await revoked(req.repo))throw Error('GitHub App repository grant was revoked');
-      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,git:args=>git(temp,args),api:prApi});
-      await git(temp,['push','--force-with-lease=refs/heads/dev:'+req.expected,'origin',req.sha+':refs/heads/dev']);
-      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi);
-      if(!(await git(temp,['ls-remote','origin','refs/heads/dev'])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
+      const pr=await prepareIntegrationPr({repo:req.repo,revision:req.sha,expected:req.expected,cards:req.cards,
+        git:args=>git(temp,args),api:prApi,targetBranch,beforeWrite:continuous?verifyWrite:()=>requireUnheld(req.repo)});
+      if (continuous) await verifyWrite();
+      else await requireUnheld(req.repo);
+      await git(temp,['push','--force-with-lease='+targetRef+':'+req.expected,'origin',req.sha+':'+targetRef]);
+      await verifyIntegrationPr(req.repo,pr.number,req.sha,prApi,{targetBranch});
+      if(!(await git(temp,['ls-remote','origin',targetRef])).startsWith(req.sha+'\t'))throw Error('Publication requires reconciliation');
     }
     const report=log.length<=32000?log:log.slice(0,4000)+'\n[Middle omitted; full report retained by the host]\n'+log.slice(-28000);
-    return {sha:req.sha,tests,log:report,awaitDeployment:req.action==='publish' && requiresLiveAcceptance(req)};
+    return {sha:req.sha,tests,log:report,...(artifact?{artifact}:{}),awaitDeployment:req.action==='publish' && requiresLiveAcceptance(req)};
   } finally {await rm(temp,{recursive:true,force:true});}
 }
-async function reply(dir) {
+async function reply(dir,output) {
   let answer;
-  try{answer={ok:true,value:await execute(dir)};}catch(e){answer={ok:false,error:String(e.message).slice(-10000)};}
-  await writeFile(join(dir,'answer.tmp'),JSON.stringify(answer),{mode:0o600,flag:'wx'});
+  try{answer={ok:true,value:await execute(dir,output)};}catch(e){answer={ok:false,error:String(e.message).slice(-10000)};}
+  const bytes=JSON.stringify(answer);
+  if (output) return output.reply(bytes);
+  await writeFile(join(dir,'answer.tmp'),bytes,{mode:0o600,flag:'wx'});
   await rename(join(dir,'answer.tmp'),join(dir,'answer.json'));
 }
 
 // A service restart may occur after claim or after writing the result but before renaming it.
 // This path observes existing evidence without issuing another consultation or push.
-async function recoverClaim(dir,id){
+async function recoverClaim(dir,id,output){
   if(await lstat(join(dir,'answer.json')).catch(()=>null))return;
-  const claimed=join(dir,'request.json');
-  try{await regular(claimed,3*1024*1024);}catch(e){if(e.code==='ENOENT')return;throw e;}
-  const req=JSON.parse(await readFile(claimed,'utf8'));
+  const req=await requestFrom(dir,output).catch(error=>{if(error.code!=='ENOENT')throw error;});
+  if(!req)return;
   if(req.brokerRequestId!==id)return;
   if (retiredRequest(req) || (scopedPublisher && req.repo !== scopedPublisher.scope.repo) ||
-      !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req) || !testRequestAllowed(req)) return storeUncertain(dir);
+      !ownRequestAllowed(req) || !allowsCohortRequest(cohort, req) || !testRequestAllowed(req)) return storeUncertain(dir,output);
   const staged=join(dir,'answer.tmp');
-  const pending=await readFile(staged,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;});
+  const pending=await (output ? output.readClaim() : readFile(staged,'utf8')).catch(e=>{if(e.code!=='ENOENT')throw e;});
+
+  if (req.action==='activate-vsemu-dev' || req.action==='verify-vsemu-dev') {
+    // This has only an idempotent local activation effect. The normal execution path still rechecks every gate.
+    if (output) await output.discardClaim();
+    else await rm(staged,{force:true});
+    await reply(dir,output);
+    return;
+  }
+  if (continuous && req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)) {
+    const value=await reconcileContinuousPublication(req).catch(()=>null);
+    if(!value)return storeUncertain(dir,output);
+    const bytes=JSON.stringify({ok:true,value});
+    if (output) return output.publish('answer.json',bytes);
+    const reconciled=join(dir,'reconciled.tmp');
+    await writeFile(reconciled,bytes,{mode:0o600,flag:'wx'});
+    await rename(reconciled,join(dir,'answer.json'));
+    return;
+  }
   if(pending){
     try{const result=JSON.parse(pending);if(typeof result.ok!=='boolean')throw Error('Incomplete answer');}
-    catch{return storeUncertain(dir);}
+    catch{return storeUncertain(dir,output);}
+    if (output) return output.publish('answer.json',pending);
     await rename(staged,join(dir,'answer.json'));return;
   }
   if(['test-red','test-head','test'].includes(req.action)&&Object.hasOwn(projects,req.repo)){
@@ -310,26 +517,30 @@ async function recoverClaim(dir,id){
           try{const {stdout}=await run('docker',['inspect',name],{timeout:10000,maxBuffer:65536});const [value]=JSON.parse(stdout);return {running:value.State.Running,owner:value.Config.Labels?.['jam-bot.validation']};}
           catch(error){if(/No such (?:object|container)/i.test(String(error.stderr??'')))return null;throw error;}
         },
-        stop:name=>run('docker',['rm','-f',name],{timeout:10000}),replay:()=>reply(dir)
+        stop:name=>run('docker',['rm','-f',name],{timeout:10000}),replay:()=>reply(dir,output)
       });return;
-    }catch(error){if(/ownership|budget exhausted/.test(error.message))return storeUncertain(dir);throw error;}
+    }catch(error){if(/ownership|budget exhausted/.test(error.message))return storeUncertain(dir,output);throw error;}
   }
   if(req.action==='publish' && Object.hasOwn(projects,req.repo) && sha(req.sha)){
     if (cohort || ciPublisher) await authorizedFiles(req);
-    const current=await gh('repos/'+req.repo+'/git/ref/heads/dev');
+    const current=await gh('repos/'+req.repo+'/git/ref/heads/'+targetBranch);
     if(current.object?.sha===req.sha){
-      const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base=dev&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
-      if(prs.length!==1)return storeUncertain(dir);
-      await verifyIntegrationPr(req.repo,prs[0].number,req.sha,prApi);
-      await writeFile(staged,JSON.stringify({ok:true,value:{sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)}}),{mode:0o600,flag:'wx'});
+      const prs=await gh('repos/'+req.repo+'/pulls?state=closed&base='+targetBranch+'&head='+encodeURIComponent(req.repo.split('/')[0]+':jam/integration-'+req.sha));
+      if(prs.length!==1)return storeUncertain(dir,output);
+      await verifyIntegrationPr(req.repo,prs[0].number,req.sha,prApi,{targetBranch});
+      const bytes=JSON.stringify({ok:true,value:{sha:req.sha,alreadyPublished:true,awaitDeployment:requiresLiveAcceptance(req)}});
+      if (output) return output.publish('answer.json',bytes);
+      await writeFile(staged,bytes,{mode:0o600,flag:'wx'});
       await rename(staged,join(dir,'answer.json'));return;
     }
   }
-  await storeUncertain(dir);
+  await storeUncertain(dir,output);
 }
-async function storeUncertain(dir){
+async function storeUncertain(dir,output){
+  const bytes=JSON.stringify({ok:false,uncertain:true,error:'Host restarted after claiming the request and has no confirmed result.'});
+  if (output) return output.publish('answer.json',bytes);
   const file=join(dir,'uncertain.tmp');
-  await writeFile(file,JSON.stringify({ok:false,uncertain:true,error:'Host restarted after claiming the request and has no confirmed result.'}),{mode:0o600});
+  await writeFile(file,bytes,{mode:0o600});
   await rename(file,join(dir,'answer.json'));
 }
 
@@ -349,19 +560,19 @@ do {
       await regular(pending,3*1024*1024);
       consult=JSON.parse(await readFile(pending,'utf8')).action==='consult';
     }catch(error){if(error.code==='ENOENT'){
-      if(!running.has(id))await recoverClaim(dir,id).catch(error=>console.error('Cannot reconcile publisher request',id,error.code??error.name));
+      if(!running.has(id))await receiverOutput(dir,output=>recoverClaim(dir,id,output)).catch(error=>console.error('Cannot reconcile publisher request',id,error.code??error.name));
       continue;
     }throw error;}
     if(consult && consultations.size>=4)continue;
     try{await rename(pending,join(dir,'request.json'));}catch{continue;}
     if(consult){
       running.add(id);
-      const active=reply(dir).catch(()=>console.error('Could not store consultation reply')).finally(()=>{running.delete(id);consultations.delete(active);});
+      const active=receiverOutput(dir,output=>reply(dir,output)).catch(()=>console.error('Could not store consultation reply')).finally(()=>{running.delete(id);consultations.delete(active);});
       consultations.add(active);
-    }else await reply(dir);
+    }else await receiverOutput(dir,output=>reply(dir,output));
   }
-  if(!scopedTransport&&!retiredRequest({repo:calculatorRepo})&&!await revoked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
-  if(!scopedTransport&&!retiredRequest({repo:sandboxRepo})&&!await revoked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
+  if(!scopedTransport&&!retiredRequest({repo:calculatorRepo})&&!await revoked(calculatorRepo)&&!await migrationBlocked(calculatorRepo))await reconcileCalculator(projects[calculatorRepo],{exchange:root});
+  if(!scopedTransport&&!retiredRequest({repo:sandboxRepo})&&!await revoked(sandboxRepo)&&!await migrationBlocked(sandboxRepo))await reconcileSandbox(projects[sandboxRepo],{exchange:root});
   if(consultations.size)await Promise.race([...consultations,delay(1000)]);
 }while(consultations.size);
 } finally {

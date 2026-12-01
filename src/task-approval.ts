@@ -1,3 +1,7 @@
+import { dirname, join } from "node:path";
+import { verifyContinuousTaskLedger } from "./continuous-task-ledger.js";
+import type { ContinuousTaskEvidence } from "./continuous-task.js";
+import { resolveTaskCard } from "./profile-card.js";
 import { appReader, GitHubRequestError, issueClient } from "./github-app.js";
 import { fingerprint } from "./work-progress.js";
 import type { SQLOutputValue } from "node:sqlite";
@@ -6,7 +10,8 @@ import type { ProfileCard } from "./profile-card.js";
 import { decodeIntake, type Intake, type Topic } from "./intake-journal.js";
 
 export interface TaskApproval {
-  issueId?: number;
+	issueId?: number;
+	continuous?: ContinuousTaskEvidence;
 	actor: GitHubActor;
 	author: GitHubActor;
 	kind?: ProfileCard["kind"];
@@ -49,6 +54,8 @@ export function approvalFromEvent(event: Intake): TaskApproval {
 		title: event.title,
 		body: event.body,
 		typeId: event.typeId,
+		...(event.issueId === undefined ? {} : { issueId: event.issueId }),
+		...(event.continuous ? { continuous: event.continuous } : {}),
 	};
 }
 
@@ -113,7 +120,25 @@ export async function validateTaskApproval(
 		read: appReader,
 		write: issueClient,
 	},
+	readOnlyReview?: "seed-recovery",
 ) {
+	if (readOnlyReview && (lockIfNeeded || !topic.continuous || !approval.continuous))
+		throw new TaskApprovalDenied("Seed recovery requires an existing locked continuous Task");
+	if (approval.continuous && !topic.continuous)
+		throw new TaskApprovalDenied("Missing installed continuous Task enrollment");
+	const verifyAdmission = () => {
+		if (topic.continuous) {
+			try {
+				verifyContinuousTaskLedger(join(dirname(topic.cwd), "intake.sqlite"), topic.continuous,
+					[{issue: number, approval}], readOnlyReview ?? (lockIfNeeded ? "admit" : "authorize"));
+			} catch (error) {
+				if (error instanceof Error && error.message === "Missing matching active admission in the continuous Task ledger")
+					throw new TaskApprovalDenied(error.message);
+				throw error;
+			}
+		}
+	};
+	verifyAdmission();
 	const read = await clients.read(topic.repository, String(topic.installation));
 	if (!(await hasTaskWriteAccess(topic, approval.actor, read)))
 		throw new TaskApprovalDenied(
@@ -136,8 +161,11 @@ export async function validateTaskApproval(
 		)
 			throw new TaskWithdrawn("Verified GitHub withdrawal before intake");
 		const kind = taskClass(issue.labels);
+		const resolved = topic.continuous && resolveTaskCard(issue.title, issue.body ?? "", kind, topic.continuous.defaultClass);
 		if (
 			kind !== approval.kind ||
+			(topic.continuous && (!resolved || resolved.card.kind !== approval.continuous?.effectiveClass ||
+				resolved.classSource !== approval.continuous?.classSource)) ||
       (approval.issueId !== undefined && issue.id !== approval.issueId) ||
 			issue.user?.id !== approval.author.id ||
 			issue.user?.type !== "User" ||
@@ -157,10 +185,12 @@ export async function validateTaskApproval(
 	check(issue);
 	if (!issue.locked && lockIfNeeded) {
 		const write = await clients.write(topic.repository, topic.installation);
+		verifyAdmission();
 		await write("/issues/" + number + "/lock", "PUT");
 		issue = await read(path);
 		check(issue);
 	}
 	if (issue.locked !== true)
 		throw new Error("Task discussion lock could not be verified");
+	verifyAdmission();
 }

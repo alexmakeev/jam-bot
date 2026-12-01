@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { atomicJson, readJson } from "./storage.js";
 import {
+	confirmClosedVsemuReceipt,
 	mailboxReceipt,
 	nativeDispatchRefused,
 	nativeWorkspaceEvidence,
@@ -17,6 +18,7 @@ import {
 import {
 	runRoleStage,
 	nativeRoleType,
+	scopedVsemuProviderMailbox,
 	type RoleStage,
 } from "./role-harness.js";
 import { reportedRuntimeBlocker, RoleStageFailure } from "./role-failure.js";
@@ -45,6 +47,7 @@ interface Checkpoint {
 	role: ReviewRole;
 	input: string;
 	verdictSubject?: string;
+	browserArtifact?: string;
 	attempts: Attempt[];
 	receipt?: Receipt;
 	failure?: string;
@@ -70,8 +73,8 @@ export function reviewEvidenceSource(receipt: Receipt) {
 export async function roleRefused(
 	job: RoleStage,
 	attempt: Pick<Attempt, "challenge" | "startedAt" | "completedAt">,
+	config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"),
 ) {
-	const config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 	const name = job.role + "-" + job.issue + "-" + attempt.challenge.slice(0, 6);
 	const types = [
 		nativeRoleType(job.role, job.workspaceManifest),
@@ -101,31 +104,42 @@ export async function roleRefused(
 	return false;
 }
 
-export async function observe(job: RoleStage, attempt: Attempt) {
-	const config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
-	if (await roleRefused(job, attempt)) return { refused: true };
+export async function observe(job: RoleStage, attempt: Attempt,
+	config = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude")) {
+	const vsemuProvider = scopedVsemuProviderMailbox(job);
+	const closedAt = attempt.completedAt ?? attempt.endedAt;
+	const original = vsemuProvider && !job.workspaceManifest ? {...attempt, completedAt:closedAt} : attempt;
+	if (await roleRefused(job, original, config)) return { refused: true };
 	const name = job.role + "-" + job.issue + "-" + attempt.challenge.slice(0, 6);
+	const vsemuWorkspace = vsemuProvider && job.workspaceManifest;
 	const sessions = [
 		...new Set(
-			job.workspaceManifest ? [attempt.challenge, job.session] : [job.session],
+			vsemuWorkspace ? [attempt.challenge] : job.workspaceManifest ? [attempt.challenge, job.session] : [job.session],
 		),
 	];
 	const types = [
 		nativeRoleType(job.role, job.workspaceManifest),
-		...(job.workspaceManifest ? ["jam-" + job.role] : []),
+		...(job.workspaceManifest && !vsemuWorkspace ? ["jam-" + job.role] : []),
 	];
 	const receipts = [];
 	for (const session of sessions) {
 		for (const agentType of types) {
-			const receipt = await mailboxReceipt({
+			const query = {
 				config,
 				cwd: job.cwd,
 				session,
 				name,
 				challenge: attempt.challenge,
 				agentType,
-			});
-			if (receipt) receipts.push(receipt);
+				...(vsemuProvider ? {verifiedSend:"vsemu-provider" as const} : {}),
+			};
+			const receipt = await mailboxReceipt(query);
+			if (!receipt) continue;
+			if (vsemuProvider && !job.workspaceManifest) {
+				if (process.platform !== "linux" || await nativeLeadOccupied(job.state)) return { live: true };
+				receipts.push(await confirmClosedVsemuReceipt(query, receipt, attempt.startedAt, job.signal,
+					closedAt));
+			} else receipts.push(receipt);
 		}
 	}
 	if (receipts.length > 1)
@@ -203,8 +217,11 @@ export async function mandatoryReview(
 		role: job.role,
 		input: job.input,
 		verdictSubject: job.nativeVerdict && nativeVerdictDigest(job.nativeVerdict),
+		...(job.vsemuBrowser ? {browserArtifact:job.vsemuBrowser.artifact.digest} : {}),
 		attempts: [],
 	};
+	if (saved.browserArtifact!==job.vsemuBrowser?.artifact.digest)
+		throw Error("Mandatory review differs from its scoped Vsemu browser artifact");
 	if (saved.session !== job.session || saved.verdictSubject !== (job.nativeVerdict && nativeVerdictDigest(job.nativeVerdict)) ||
 		(job.nativeVerdict && saved.input !== job.input))
 		throw Error("Mandatory review differs from its original identity or subject");
@@ -240,6 +257,11 @@ export async function mandatoryReview(
 			if (!isDeepStrictEqual(verified.receipt,receipt))
 				return stop("The mandatory reviewer result differs from its original dispatch");
 		} else if (await roleRefused(job, attempt)) return stop(refusal);
+		if (job.vsemuBrowser && (receipt.browserEvidence?.revision!==job.revision ||
+			receipt.browserEvidence.artifact!==job.vsemuBrowser.artifact.digest ||
+			receipt.browserEvidence.navigated!==true || receipt.browserEvidence.snapshot!==true ||
+			(job.vsemuBrowser.lease.catalog && receipt.browserEvidence.catalog!=="home-family-draft-navigation")))
+			return stop("The original Vsemu Integrator browser evidence is missing");
 		const blocker = reportedRuntimeBlocker(job.role, receipt.output, receipt.outcome);
 		if (blocker) return stop(blocker.message);
 		if (receipt.outcome?.kind === "decision") return stop("Mandatory review requires a material decision");

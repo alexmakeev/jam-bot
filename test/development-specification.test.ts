@@ -11,6 +11,7 @@ import {
 	recoveredArchitectureReceipt,
 	savedDevelopmentContract,
 	verifiedGovernanceProposal,
+	verifyCatalogSuccessorProposal,
 	developmentProposalInstructions,
 	pinDevelopmentContract,
 	prepareDevelopmentSpecification,
@@ -444,4 +445,57 @@ test("a Dev-only amendment preserves the original contract, behavioral proof, an
 		savedDevelopmentContract(folder),
 		/supplemental receipt/,
 	);
+});
+
+test("Vsemu catalog and served Dev requirements are explicit checks on the original approved card", () => {
+	const files = ["docs/education-tree-v1.json", "src/catalog.json", "scripts/test-catalog-schema.mjs"];
+	const task = {
+		...approval,
+		title: "Complete the approved catalog entries",
+		body: "Verify the catalog on the combined candidate and the actual updated Dev.",
+	};
+	const configured = {
+		...recipe,
+		recipe: "vsemu-vue-site-v1",
+		capability: "c".repeat(64),
+		checks: ["baseline", "assertion-red", "worker-green", "combined-green", "browser-vsemu",
+			"browser-vsemu-catalog", "deployed-vsemu-catalog"],
+	};
+	const proposal = JSON.stringify({
+		decision: task.title,
+		coverage: [{ requirement: task.body, checks: ["browser-vsemu-catalog", "deployed-vsemu-catalog"] }],
+		notes: [],
+		unsupported: [],
+	});
+	const contract = developmentContract(recipe.issue, task, "a".repeat(40), files, configured);
+	assert.deepEqual(contract.files, files);
+	assert.deepEqual(contract.tests, ["scripts/test-catalog-schema.mjs"]);
+	const specification = renderDevelopmentSpecification(contract, task, proposal);
+	assert.match(specification, /catalog/i);
+	assert.match(specification, /Dev/);
+	assert.throws(() => renderDevelopmentSpecification(contract, task,
+		JSON.stringify({ ...JSON.parse(proposal), coverage: [] })), /must map approved requirements/);
+	const legacy = developmentContract(recipe.issue, task, "a".repeat(40), files, {
+		...configured,
+		identity: "a".repeat(64),
+		capability: undefined,
+		checks: configured.checks.slice(0, 5),
+	});
+	assert.throws(() => renderDevelopmentSpecification(legacy, task, proposal), /outside the configured/);
+	const original = JSON.stringify({ decision: task.title, coverage: [],
+		notes: [], unsupported: [{requirement:task.body,reason:"The original runner has neither capability."}] });
+	const approvedMapping = [
+		{requirement:task.body,check:"browser-vsemu-catalog"},
+		{requirement:task.body,check:"deployed-vsemu-catalog"},
+	] as const;
+	assert.equal(verifyCatalogSuccessorProposal(legacy,contract,task,original,approvedMapping,proposal),specification);
+	assert.throws(()=>verifyCatalogSuccessorProposal(legacy,contract,task,original,approvedMapping.slice(1),proposal),/must map every/);
+	assert.throws(()=>verifyCatalogSuccessorProposal(legacy,{...contract,base:"b".repeat(40)},task,
+		original,approvedMapping,proposal),/original task/);
+	assert.throws(()=>verifyCatalogSuccessorProposal(legacy,contract,task,original,approvedMapping,
+		JSON.stringify({ ...JSON.parse(proposal), coverage: [] })),/omitted original or newly authorized/);
+	assert.throws(() => developmentContract(recipe.issue, task, "a".repeat(40), files, {
+		...configured,
+		recipe: "node-strip",
+	}));
 });

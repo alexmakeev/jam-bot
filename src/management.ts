@@ -15,11 +15,13 @@ import {
 } from "./management-contract.js";
 import {
 	configureTopic,
+	migrationHeld,
 	projectConnector,
 	serverIdentity,
 	sourceUri,
 	workClass,
 } from "./management-projects.js";
+import type { ProjectMigration } from "./project-migration.js";
 import type { TopicRuntime } from "./topics.js";
 
 const target = z.strictObject(targetFields);
@@ -68,6 +70,7 @@ export async function createManagement(
 	routes: Map<string, TopicRuntime>,
 	onTopicAdded: (topic: TopicRuntime) => void = () => {},
 	connect = projectConnector(state, routes, onTopicAdded),
+	migration?: {state:ProjectMigration; operations:readonly ManagementOperation[]},
 ) {
 	const serverId = serverIdentity(state);
 	const name = process.env.JAM_SERVER_NAME || "JAM-Bot";
@@ -300,6 +303,7 @@ export async function createManagement(
 				return { updated: true };
 			},
 		},
+		...(migration?.operations ?? []),
 		...taskOperations(routes),
 		...secretOperations(routes, serverId),
 		...diagnosticOperations(routes),
@@ -308,6 +312,7 @@ export async function createManagement(
 			routes,
 			environments.find((op) => op.name === "environment_deploy")!,
 			active,
+			migration?.state,
 		),
 	];
 	return {
@@ -324,7 +329,13 @@ export async function createManagement(
 			const input = op.input.parse(raw);
 			if (op.mutate || typeof input.serverId === "string")
 				requireServer(serverId, String(input.serverId));
-			const value = await op.run(input);
+			const repoId = typeof input.repoId === "number" ? input.repoId : undefined;
+			const track = migration && repoId !== undefined && !migration.operations.includes(op);
+			const release = track ? migration.state.begin(repoId!) : undefined;
+			if (track && !release) throw migrationHeld();
+			let value;
+			try { value = await op.run(input); }
+			finally { release?.(); }
 			const checked = op.output.safeParse(value);
 			if (!checked.success)
 				throw new ManagementError(

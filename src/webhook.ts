@@ -1,6 +1,6 @@
 import { devStageMatches, ownDevStructuredTopic } from "./dev-structured-stage.js";
 import { LeoInbox } from "./leo-routing.js";
-import { parseTaskCard } from "./profile-card.js";
+import { parseTaskCard, resolveTaskCard } from "./profile-card.js";
 import { startHumanTurn } from "./work-progress.js";
 import type { InstallationGrants } from "./installation-grants.js";
 import { decisionReply, receiveDecisionReply } from "./material-decision.js";
@@ -21,6 +21,7 @@ import { receiveSharedWebhook } from "./shared-app-http.js";
 import type { RoutedDeliveryLedger } from "./routed-delivery-ledger.js";
 import { topicKey, type TopicRuntime } from "./topics.js";
 import type { ManagementHandler } from "./management-transport.js";
+import type { ProjectMigration } from "./project-migration.js";
 import { TaskAdmission } from "./task-admission.js";
 import { hasTaskWriteAccess, taskClass } from "./task-approval.js";
 import { usesDependencies } from "./github-dependencies.js";
@@ -38,6 +39,7 @@ async function receive(
 	canApprove: typeof hasTaskWriteAccess,
 	admission: TaskAdmission,
 	grants?: InstallationGrants,
+	migration?: ProjectMigration,
 ) {
 	const end = (status: number, data?: string) => {
 		res.writeHead(status);
@@ -66,7 +68,7 @@ async function receive(
 	const expected = createHmac("sha256", secret).update(bytes).digest();
 	if (!timingSafeEqual(expected, Buffer.from(sig.slice(7), "hex")))
 		return end(403);
-	const result = await receiveVerified(bytes, req.headers, routes, canApprove, admission, grants);
+	const result = await receiveVerified(bytes, req.headers, routes, canApprove, admission, grants, undefined, migration);
 	return end(result.status);
 }
 
@@ -78,8 +80,10 @@ async function receiveVerified(
 	canApprove: typeof hasTaskWriteAccess,
 	admission: TaskAdmission,
 	grants?: InstallationGrants,
-	routed = false,
+	forward?: Delivery,
+	migration?: ProjectMigration,
 ): Promise<EventResult> {
+	const routed = Boolean(forward);
 	const end = (status: number, effect = false): EventResult => ({
 		status,
 		disposition: status === 409 ? "conflict" : status >= 400 ? "unavailable" : effect || status === 202 ? "accepted" : "ignored",
@@ -151,9 +155,19 @@ async function receiveVerified(
 	const installation = data.installation?.id;
 	if (!Number.isSafeInteger(repoId) || !Number.isSafeInteger(installation))
 		return end(403);
+	const finished = migration?.begin(repoId);
+	if (migration && !finished) return end(503);
+	try {
 	const route = routes.get(topicKey(installation, repoId));
 	if (!route || data.repository.full_name !== route.topic.repository)
 		return end(403);
+	const continuous = route.topic.continuous;
+	if (continuous && (!forward || forward.server !== continuous.server ||
+		forward.generation !== continuous.generation || forward.scope.app !== continuous.app ||
+		forward.scope.account !== continuous.account || forward.scope.repo !== continuous.repoId ||
+		forward.scope.installation !== continuous.installation ||
+		(data.installation.app_id !== undefined && data.installation.app_id !== continuous.app)))
+		return end(409);
 	if (route.structuredTest) {
 		const test = route.structuredTest;
 		if (routed || dependencyEvent || approvalComment) return end(204);
@@ -165,10 +179,18 @@ async function receiveVerified(
 	}
 	if (process.env.JAM_DEV_STRUCTURED_BINDING_FILE && ownDevStructuredTopic(route.topic) && !route.devLeo) return end(503);
 	if (dependencyEvent || withdrawal) {
-		if (!usesDependencies(route.topic)) return end(204);
+		if (!usesDependencies(route.topic) && !(withdrawal && continuous)) return end(204);
 		const delivery = headers["x-github-delivery"];
 		if (typeof delivery !== "string" || !deliveryId.test(delivery))
 			return end(400);
+		let recorded = false;
+		if (withdrawal && continuous) {
+			if (!Number.isSafeInteger(data.issue.id) || data.issue.id <= 0 ||
+				!Number.isSafeInteger(data.issue.number) || data.issue.number <= 0)
+				return end(400);
+			recorded = route.journal.withdrawContinuousTask(data.issue.number, data.issue.id, delivery.toLowerCase());
+		}
+		if (!usesDependencies(route.topic)) return end(204, recorded);
 		route.journal.wakeDependencies(delivery.toLowerCase());
 		return end(204, true);
 	}
@@ -247,6 +269,7 @@ async function receiveVerified(
 	)
 		return end(204);
 	if (data.action === "opened" && issue.user?.id !== actor.id) return end(204);
+	if (continuous && (!Number.isSafeInteger(issue.id) || issue.id <= 0)) return end(400);
 	if (
 		typeof delivery !== "string" ||
 		!deliveryId.test(delivery) ||
@@ -276,13 +299,16 @@ async function receiveVerified(
 	} catch {
 		return end(422);
 	}
+	const resolved = continuous && resolveTaskCard(issue.title, issue.body ?? "", kind, continuous.defaultClass);
+	if (continuous && !resolved) return end(422);
 	if (
 		!(await canApprove(route.topic, actor)) ||
 		(author.id !== actor.id && !(await canApprove(route.topic, author)))
 	)
 		return end(204);
+	if (migration?.blocked(repoId) || routes.get(topicKey(installation, repoId)) !== route) return end(503);
 	const event = {
-		delivery: route.devLeo ? delivery.toLowerCase() : delivery,
+		delivery: route.devLeo || continuous ? delivery.toLowerCase() : delivery,
 		issue: issue.number,
 		action: "task",
 		approvalSource: data.action,
@@ -292,6 +318,13 @@ async function receiveVerified(
 		authorId: author.id,
 		authorLogin: author.login,
 		kind,
+		...(resolved && forward ? {
+			issueId: issue.id as number,
+			continuous: {
+				delivery: delivery.toLowerCase(), payloadDigest: forward.digest,
+				effectiveClass: resolved.card.kind, classSource: resolved.classSource,
+			},
+		} : {}),
 		title: issue.title,
     body: issue.body ?? "",
   } as const;
@@ -312,6 +345,7 @@ async function receiveVerified(
     return end(status);
   }
   return end(await admission.admit(route, event));
+	} finally { finished?.(); }
 }
 type IssuePin = { number: number; issueId: number };
 
@@ -366,11 +400,15 @@ export function routedIntake(
 	admission = new TaskAdmission(),
 	pilot?: IssuePin,
 	cohort?: IssuePin[],
+	requireContinuous = false,
+	migration?: ProjectMigration,
 ) {
 	const pins = cohort ?? (pilot ? [pilot] : undefined);
 	return (event: Delivery) => ledger.deliver(event, async () => {
+		if (migration?.blocked(event.scope.repo)) return "unavailable";
 		const route = routes.get(topicKey(event.scope.installation, event.scope.repo));
 		if (!route) return "stale";
+		if (requireContinuous && !route.topic.continuous) return "unavailable";
 		const body = Buffer.from(event.body, "base64");
 		if (pins) {
 			const disposition = routedPilotDisposition(event, body, pins, route.topic.repository, Boolean(cohort));
@@ -378,7 +416,7 @@ export function routedIntake(
 		}
 		const result = await receiveVerified(body, {
 			"x-github-event": event.event, "x-github-delivery": event.delivery,
-		}, routes, canApprove, admission, undefined, true);
+		}, routes, canApprove, admission, undefined, event, migration);
 		return result.disposition;
 	});
 }
@@ -419,6 +457,7 @@ export function webhook(
 	management?: ManagementHandler,
 	grants?: InstallationGrants,
 	routed?: RoutedReceiver,
+	migration?: ProjectMigration,
 ) {
 	return createServer(
 		{ requestTimeout: 30_000, headersTimeout: 15_000, maxHeaderSize: 16384 },
@@ -430,7 +469,7 @@ export function webhook(
 					? management(req, res)
 					: routed && req.method === "POST" && ["/github", "/jam/ownership"].includes(req.url ?? "")
 						? receivePrivate(req, res, routed)
-						: receive(req, res, routes, secret, canApprove, admission, grants);
+						: receive(req, res, routes, secret, canApprove, admission, grants, migration);
 			handled.catch(() => {
 				if (!res.headersSent) res.writeHead(503);
 				res.end();

@@ -4,11 +4,12 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const source = fileURLToPath(new URL("..", import.meta.url));
 const helper = join(source, "scripts/install-publisher-layout.mjs");
 const smoke = "own-management-smoke.mjs";
+const closure = "vsemu-published-closure.mjs";
 
 async function layout(t) {
   const root = await mkdtemp(join(tmpdir(), "jam-publisher-layout-"));
@@ -34,8 +35,10 @@ for (const mode of ["0600", "0700"]) {
     await writeFile(config, "configuration");
     await writeFile(local, "unmanaged");
     await writeFile(installed, "stale");
-    for (const name of ["broker-approval.js", "profile-card.js", "project-values-reader.js"]) {
-      await writeFile(join(compiled, name), name);
+    for (const name of ["broker-approval.js", "continuous-task.js", "continuous-task-ledger.js", "profile-card.js", "project-values-reader.js", "vsemu-browser-binding.js", "vsemu-validation.js"]) {
+      await writeFile(join(compiled, name), name === "vsemu-validation.js"
+        ? 'export const vsemuRecipe="fixture", vsemuTestPaths=[], vsemuTestPath=()=>false;'
+        : name);
     }
     for (let pass = 0; pass < 2; pass++) {
       const result = install(mode);
@@ -43,7 +46,22 @@ for (const mode of ["0600", "0700"]) {
       assert.deepEqual(await readFile(installed), smokeBytes);
       assert.equal((await stat(installed)).mode & 0o777, Number.parseInt(mode, 8));
       assert.equal((await stat(join(publisher, "profile-broker.mjs"))).mode & 0o777, Number.parseInt(mode, 8));
+      const installedClosure = join(publisher, closure);
+      assert.deepEqual(await readFile(installedClosure), await readFile(join(source, "scripts/macos", closure)));
+      assert.equal((await stat(installedClosure)).mode & 0o777, Number.parseInt(mode, 8));
+      const loaded = spawnSync(process.execPath, ["--input-type=module", "-e",
+        'const m = await import(process.env.JAM_TEST_INSTALLED_MODULE); if (typeof m.verifyPublishedVsemuHost !== "function") process.exit(1);'],
+        {encoding:"utf8",env:{...process.env,JAM_TEST_INSTALLED_MODULE:pathToFileURL(installedClosure).href}});
+      assert.equal(loaded.status, 0, loaded.stderr);
+      for (const input of ["unit-reporter.mjs", "vsemu-build-export.mjs", "vsemu-candidate-browser.mjs",
+        "vsemu-source-check.mjs", "vsemu-unit-tests.mjs"]) {
+        assert.equal((await stat(join(publisher,input))).mode & 0o777, 0o644, input);
+        assert.deepEqual(await readFile(join(publisher,input)), await readFile(join(source,"scripts/macos",input)));
+      }
       const runtime = join(publisher, "runtime");
+      assert.equal((await stat(join(runtime,"vsemu-validation.js"))).mode & 0o777,0o644);
+      assert.deepEqual(await readFile(join(runtime,"vsemu-validation.js")),await readFile(join(compiled,"vsemu-validation.js")));
+      assert.equal((await stat(runtime)).mode & 0o777,0o700);
       assert.deepEqual(JSON.parse(await readFile(join(runtime, "package.json"), "utf8")), { type: "module" });
       assert.equal(await readFile(join(runtime, "profile-card.js"), "utf8"), "profile-card.js");
       const transport = "publisher-transport.mjs";

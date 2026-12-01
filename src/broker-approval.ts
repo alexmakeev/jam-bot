@@ -1,9 +1,11 @@
-import { parseTaskCard } from "./profile-card.js";
+import { resolveTaskCard, type ProfileKind } from "./profile-card.js";
 import type { TaskApproval } from "./task-approval.js";
 
 interface RepoIssue {
 	number: number;
+	id?: number;
 	state: string;
+	state_reason?: string;
 	locked: boolean;
 	pull_request?: unknown;
 	title: string;
@@ -24,13 +26,15 @@ export async function brokerFiles(
 	issue: RepoIssue,
 	approval: TaskApproval,
 	access: Access,
+	{defaultClass, recovery = false}: {defaultClass?: ProfileKind; recovery?: boolean} = {},
 ): Promise<string[]> {
 	if (
 		!approval ||
 		!Number.isSafeInteger(number) ||
 		issue.number !== number ||
 		issue.pull_request ||
-		issue.state !== "open" ||
+		(issue.state !== "open" && !(recovery && issue.state === "closed" && issue.state_reason === "completed")) ||
+		(approval.issueId !== undefined && issue.id !== approval.issueId) ||
 		!issue.locked ||
 		issue.type?.name !== "Task" ||
 		issue.type.id !== approval.typeId ||
@@ -64,8 +68,11 @@ export async function brokerFiles(
 		)
 			throw Error("Task author or approver lacks effective write access");
 	}
-	const profile = parseTaskCard(issue.title, approval.body, approval.kind);
-	if (!profile || profile.kind !== "development" || !profile.files.length)
+	const resolved = resolveTaskCard(issue.title, approval.body, approval.kind, defaultClass);
+	if (!resolved || resolved.card.kind !== "development" || !resolved.card.files.length)
 		throw Error("Task has no authorized development files");
-	return profile.files;
+	if (approval.continuous && (resolved.card.kind !== approval.continuous.effectiveClass ||
+		resolved.classSource !== approval.continuous.classSource))
+		throw Error("Effective Task class changed after approval");
+	return resolved.card.files;
 }

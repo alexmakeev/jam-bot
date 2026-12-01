@@ -5,6 +5,8 @@ import {
 	targetFields,
 	type ManagementOperation,
 } from "./management-contract.js";
+import { migrationHeld } from "./management-projects.js";
+import type { ProjectMigration } from "./project-migration.js";
 import type { TopicRuntime } from "./topics.js";
 
 const target = z.strictObject({ ...targetFields, requestId: z.uuid() });
@@ -27,6 +29,7 @@ export function deploymentJobs(
 	routes: ReadonlyMap<string, TopicRuntime>,
 	deploy: ManagementOperation,
 	active: Set<Promise<void>>,
+	migration?: ProjectMigration,
 ): ManagementOperation[] {
 	for (const route of routes.values()) {
 		prepare(route);
@@ -87,8 +90,13 @@ export function deploymentJobs(
 					const finish = db.prepare(
 						"UPDATE management_deployments SET state=?,message=? WHERE requestId=?",
 					);
+					const release=migration?.begin(input.repoId);
+					if (migration && !release) throw migrationHeld();
 					const job = Promise.resolve()
-						.then(() => deploy.run(args))
+						.then(() => {
+							if (migration?.blocked(input.repoId)) throw migrationHeld();
+							return deploy.run(args);
+						})
 						.then((value) => {
 							if (value.healthy !== true || value.revision !== args.revision)
 								throw Error("Revision not confirmed");
@@ -102,7 +110,7 @@ export function deploymentJobs(
 									: "Deployment failed. Inspect the environment status and host log.",
 								requestId,
 							);
-						});
+						}).finally(()=>release?.());
 					active.add(job);
 					void job.then(
 						() => active.delete(job),

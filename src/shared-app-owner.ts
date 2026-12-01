@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { z } from "zod";
+import { readMigrationRecord, standbyRestored } from "./project-migration.js";
 
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
@@ -91,7 +92,7 @@ type OwnerOptions = {
 	ready: (repo: number) => boolean;
 };
 
-export function readSharedOwnership(options: OwnerOptions, scope: RepositoryScope): Ownership {
+export function readSharedOwnership(options: OwnerOptions, scope: RepositoryScope, includeStandby = true): Ownership {
 	if (!scopeMatches(scope, { ...options.connection, repo: scope.repo })) return { status: "indeterminate" };
 	let db: DatabaseSync | undefined;
 	try {
@@ -104,15 +105,27 @@ export function readSharedOwnership(options: OwnerOptions, scope: RepositoryScop
 		const location = db.prepare("SELECT repository,installation,paused FROM project_locations WHERE repoId=?").get(scope.repo);
 		const bindings = [...staticRows, project, location].filter(row => row !== undefined);
 		const binding = bindings[0];
-		if (options.retired?.has(scope.repo) || !binding) return { status: "unowned" };
 		const expected = options.placements?.get(scope.repo);
+		const migration = readMigrationRecord(db,scope.repo);
+		const generation = expected?.generation ?? options.generation;
+		if (migration) {
+			if (migration.serverId!==options.server || migration.installation!==scope.installation ||
+				(expected && migration.repository!==expected.name) || (binding && migration.repository!==binding.repository))
+				return {status:"indeterminate"};
+			if (migration.phase==="retired")
+				return migration.drainDigest && migration.snapshotDigest ? {status:"unowned"} : {status:"indeterminate"};
+			if (migration.generation!==generation) return {status:"indeterminate"};
+			if (migration.phase!=="active") return {status:"owned",generation,
+				ready: Boolean(includeStandby && expected && project && location?.paused===0 && !options.retired?.has(scope.repo) &&
+					bindings.every(row => row.installation===scope.installation && row.repository===migration.repository) &&
+					standbyRestored(db,migration))};
+		}
+		if (options.retired?.has(scope.repo)) return {status:"unowned"};
+		if (!binding) return expected || migration ? {status:"indeterminate"} : {status:"unowned"};
 		if (options.placements && (!expected || expected.name !== binding.repository)) return { status: "indeterminate" };
 		if (bindings.some(row => row.installation !== scope.installation || row.repository !== binding.repository))
 			return { status: "indeterminate" };
-		return {
-			status: "owned", generation: expected?.generation ?? options.generation,
-			ready: location?.paused !== 1 && options.ready(scope.repo),
-		};
+		return { status: "owned", generation, ready: location?.paused !== 1 && options.ready(scope.repo) };
 	} catch {
 		return { status: "indeterminate" };
 	} finally {
@@ -129,7 +142,7 @@ export function createSharedOwner(
 		const { server, scope, nonce, roster } = parsed;
 		if (server !== options.server || roster !== options.rosterVersion) throw Error("Wrong ownership receiver");
 		const identity = { server, scope, nonce, roster };
-		const read = () => readSharedOwnership(options, scope);
+		const read = () => readSharedOwnership(options, scope, parsed.kind === "lookup");
 		const claim = read();
 		if (parsed.kind === "lookup")
 			return seal(options.secret, "reply", { kind: "ownership", ...identity, ...claim });

@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import {
+	checkout,
 	consultationReady,
 	exchange,
 	git,
@@ -394,4 +395,42 @@ test("publication observations are fresh after a negative response rather than c
 	}
 	assert.notEqual(ids[0], ids[1]);
 	assert.deepEqual(await readdir(root), []);
+});
+
+test("receiver checkout uses a main seed as its exact expected head through the legacy response", async (t) => {
+	const state = await mkdtemp(join(tmpdir(), "jam-main-seed-"));
+	t.after(() => rm(state, {recursive: true, force: true}));
+	const root = join(state, "exchange"), source = join(state, "source");
+	await mkdir(root);
+	await git(state, "init", "--initial-branch=main", source);
+	await writeFile(join(source, "README.md"), "main baseline");
+	await git(source, "add", "README.md");
+	await git(source, "commit", "-m", "main baseline");
+	const head = await git(source, "rev-parse", "refs/heads/main");
+	await git(source, "branch", "seed", "main");
+	const old = process.env.JAM_PROFILE_EXCHANGE;
+	process.env.JAM_PROFILE_EXCHANGE = root;
+	t.after(() => {
+		if (old === undefined) delete process.env.JAM_PROFILE_EXCHANGE;
+		else process.env.JAM_PROFILE_EXCHANGE = old;
+	});
+	const checked = checkout(state, "owner/project", 4, AbortSignal.timeout(5000));
+	void checked.catch(() => {});
+	let job: string | undefined;
+	for (let i = 0; i < 100 && !job; i++) {
+		job = (await readdir(root)).find(name => !name.startsWith("."));
+		if (!job) await delay(10);
+	}
+	assert.ok(job);
+	const dir = join(root, job);
+	assert.deepEqual(JSON.parse(await readFile(join(dir, "request.ready"), "utf8")), {
+		action: "seed", repo: "owner/project", scope: "issue:4", brokerRequestId: job,
+	});
+	await git(source, "bundle", "create", join(dir, "seed.bundle"), "refs/heads/seed");
+	await writeFile(join(dir, "answer.json"), JSON.stringify({ok: true, value: {sha: head, dev: head}}));
+	const {tree, base, expected} = await checked;
+	assert.equal(base, head);
+	assert.equal(expected, head);
+	assert.equal(await git(tree, "rev-parse", "HEAD"), head);
+	assert.equal(await readFile(join(tree, "README.md"), "utf8"), "main baseline");
 });

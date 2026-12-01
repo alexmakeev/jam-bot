@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { vsemuTestPath, vsemuTestPaths } from "./vsemu-validation.js";
 export const developmentEvidenceVersion = "development-static-v1";
 export const developmentToolVersions = {
 	typescript: "7.0.2",
@@ -198,4 +199,66 @@ export function requireGreenQuality(
 	)
 		throw Error("GREEN requires complete passing unit execution evidence");
 	return receipt;
+}
+
+const vsemuExecution = z.strictObject({
+	version: z.literal("vsemu-vue-site-v1"),
+	execution: executionSchema,
+	tests: z.array(z.string()).min(1).max(6),
+	lock: z.literal("6e50803d8029ec96d32d6b7f808c3f12d1aed39295f34011a4bffb435c715a16"),
+	package: z.literal("e51e0d80f35811b6eb5c2a96cf999d5bbbaae3ed25ff09e87ebf1ae650d457ad"),
+});
+
+function vsemuReceipt(log: string, revision: string, tree?: string) {
+	const result = vsemuExecution.parse(one(log, "Vsemu validation: "));
+	if (result.execution.testRevision !== revision ||
+		(tree !== undefined && result.execution.tree !== tree) ||
+		new Set(result.tests).size !== result.tests.length ||
+		!result.tests.every(vsemuTestPath))
+		throw Error("Vsemu evidence differs from the exact candidate or test selection");
+	return { ...result, units: unitSchema.parse(one(log, "Unit results: ")) };
+}
+
+export function requireVsemuAssertionRed(
+	log: string, revision: string, expected: {productionRevision: string; tree: string},
+) {
+	const {execution, tests, units} = vsemuReceipt(log, revision, expected.tree);
+	if (execution.stage !== "test-red" || execution.productionRevision !== expected.productionRevision ||
+		!units.assertionOnly || units.failed < 1 || units.passed + units.failed !== tests.length ||
+		units.skipped || units.todo || units.aggregates || units.incomplete)
+		throw Error("Vsemu RED requires complete assertion failures on baseline production");
+	return units;
+}
+
+export function requireVsemuGreen(
+	log: string, revision: string, tree?: string, artifact?: {digest: string; tree: string},
+	catalogRequired = false,
+) {
+	const {execution, tests, units} = vsemuReceipt(log, revision, tree);
+	if (execution.stage === "test-red" || execution.productionRevision !== revision ||
+		tests.length !== vsemuTestPaths.length || units.passed !== tests.length || units.failed ||
+		units.aggregates || units.skipped || units.todo || units.incomplete)
+		throw Error("Vsemu GREEN requires all fixed checks on the exact revision");
+	if (execution.stage === "test" || execution.stage === "publish" || artifact) {
+		const browser = z.strictObject({
+			revision: identity, artifact: z.string().regex(/^[a-f0-9]{64}$/),
+			checks: z.tuple([
+				z.literal("lesson-frame"), z.literal("wrong-answer"), z.literal("correct-answer"),
+				z.literal("stage-one"), z.literal("reload-persistence"),
+			]),
+		}).parse(one(log, "Vsemu browser: "));
+		if (!artifact || artifact.tree !== execution.tree ||
+			browser.revision !== revision || browser.artifact !== artifact.digest)
+			throw Error("Vsemu Chromium did not verify the exact artifact");
+	}
+	if (catalogRequired) {
+		const catalog = z.strictObject({
+			version: z.literal(1), revision: identity, tree: identity,
+			artifact: z.string().regex(/^[a-f0-9]{64}$/), check: z.literal("home-family-draft-navigation"),
+		}).parse(one(log, "Vsemu catalog: "));
+		if (!artifact || catalog.revision !== revision || catalog.tree !== execution.tree ||
+			catalog.tree !== artifact.tree || catalog.artifact !== artifact.digest)
+			throw Error("Vsemu Chromium catalog did not verify the exact artifact");
+	}
+	return units;
 }

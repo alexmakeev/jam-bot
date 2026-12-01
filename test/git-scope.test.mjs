@@ -372,3 +372,23 @@ test("refined RED overlays candidate tests on original production even after dev
 		["test/new.test.mjs", "test/previous.test.mjs", "test/removed.test.mjs"],
 	);
 });
+
+test("main validation fetches the configured target and rejects a stale lease", async t => {
+	const { directory, git, commit, original } = await repository(t);
+	const remote = join(directory, "remote.git");
+	await git(["init", "--bare", remote]);
+	await git(["remote", "add", "origin", remote]);
+	await git(["push", "origin", "dev"]);
+	const latest = await commit("main.ts", "Main branch advances\n");
+	await git(["push", "origin", "HEAD:refs/heads/main"]);
+	const unexpectedDefault = () => assert.fail("Configured main must be used");
+	await fetchValidationBase(git, {action: "test-head", base: original, expected: original},
+		latest, unexpectedDefault, "main");
+	assert.equal(await git(["rev-parse", "refs/heads/base"]), latest);
+	await assert.rejects(
+		fetchValidationBase(git, {action: "publish", base: original, expected: original},
+			latest, unexpectedDefault, "main"), /Remote main changed/,
+	);
+	await fetchValidationBase(git, {action: "publish", base: latest, expected: latest},
+		latest, unexpectedDefault, "main");
+});

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import type { DatabaseSync } from "node:sqlite";
 import { issueClient, publisherIdentity } from "./github-app.js";
 import { loadProjectValues, responsible } from "./project-values.js";
-import { runRoleStage } from "./role-harness.js";
+import { enrolledVsemuMailbox, runRoleStage } from "./role-harness.js";
 import { mailboxReceipt } from "./native-teammate.js";
 import { atomicJson, readJson } from "./storage.js";
 import { git } from "./profile-checkout.js";
@@ -152,9 +152,10 @@ export async function deliverReviewNotice(
 					serviceObservation: notice.reason,
 				});
 			try {
+				const vsemuMailbox = enrolledVsemuMailbox(topic);
 				let receipt: Awaited<ReturnType<typeof mailboxReceipt>>;
 				if (notice.challenge)
-					receipt = await mailboxReceipt({
+					receipt = vsemuMailbox ? undefined : await mailboxReceipt({
 						config: process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"),
 						cwd: topic.cwd,
 						session,
@@ -175,6 +176,7 @@ export async function deliverReviewNotice(
 							issue: notice.issue,
 							input,
 							signal,
+							vsemuMailbox,
 						},
 						challenge as ReturnType<typeof randomUUID>,
 					);

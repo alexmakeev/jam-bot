@@ -35,14 +35,16 @@ type AuthorityOptions = {
 	request: (path: string, token: string, method?: "GET" | "POST", body?: object) => Promise<unknown>;
 };
 
+export async function sharedAppJwt(app:number, key:()=>Promise<KeyObject>) {
+	const encode = (part: object) => Buffer.from(JSON.stringify(part)).toString("base64url");
+	const now = Math.floor(Date.now() / 1000);
+	const jwt = encode({ alg: "RS256", typ: "JWT" }) + "." +
+		encode({ iat: now - 60, exp: now + 60, iss: String(app) });
+	return jwt + "." + createSign("RSA-SHA256").update(jwt).sign(await key()).toString("base64url");
+}
+
 export function createSharedGitHubAuthority(options: AuthorityOptions) {
-	async function appJwt() {
-		const encode = (part: object) => Buffer.from(JSON.stringify(part)).toString("base64url");
-		const now = Math.floor(Date.now() / 1000);
-		const jwt = encode({ alg: "RS256", typ: "JWT" }) + "." +
-			encode({ iat: now - 60, exp: now + 60, iss: String(options.app) });
-		return jwt + "." + createSign("RSA-SHA256").update(jwt).sign(await options.key()).toString("base64url");
-	}
+	const appJwt = () => sharedAppJwt(options.app, () => options.key());
 
 	async function readInstallation(jwt: string) {
 		let current: z.infer<typeof installationRecord>;

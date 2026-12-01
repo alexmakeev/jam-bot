@@ -10,26 +10,27 @@ import { openAppPublisherCredential, withAppGitCredential } from "./app-publishe
 const run = promisify(execFile);
 const revision = /^[a-f0-9]{40}$/;
 
-function permitsGit(args) {
+function permitsGit(args, targetRef) {
 	if (args[0] === "ls-remote")
 		return args.length === 3 && args[1] === "origin" &&
-			/^refs\/heads\/(?:dev|jam\/integration-[a-f0-9]{40})$/.test(args[2]);
+			(args[2] === targetRef || /^refs\/heads\/jam\/integration-[a-f0-9]{40}$/.test(args[2]));
 	if (args[0] === "fetch")
 		return args.length === 4 && args[1] === "--no-tags" &&
-			args[2] === "origin" && /^refs\/heads\/dev:refs\/heads\/(?:seed|base)$/.test(args[3]);
+			args[2] === "origin" && ["seed", "base"].some(ref => args[3] === targetRef + ":refs/heads/" + ref);
 	if (args[0] !== "push" || args.length !== 4 || args[2] !== "origin")
 		return false;
 	const [sha, ref] = args[3].split(":");
 	return revision.test(sha) && (
-		(ref === "refs/heads/dev" && /^--force-with-lease=refs\/heads\/dev:[a-f0-9]{40}$/.test(args[1])) ||
+		(ref === targetRef && args[1].startsWith("--force-with-lease=" + targetRef + ":") &&
+			revision.test(args[1].slice(("--force-with-lease=" + targetRef + ":").length))) ||
 		(ref === "refs/heads/jam/integration-" + sha && args[1] === "--force-with-lease=" + ref + ":")
 	) && args[3] === sha + ":" + ref;
 }
 
-function gitFailure(args, error) {
+function gitFailure(args, error, targetBranch, targetRef) {
 	const write = args[0] === "push";
 	const operation = write
-		? (args[3].endsWith(":refs/heads/dev") ? "update dev" : "create integration ref")
+		? (args[3].endsWith(":" + targetRef) ? "update " + targetBranch : "create integration ref")
 		: (args[0] === "fetch" ? "fetch base" : "read remote ref");
 	const stderr = typeof error?.stderr === "string" ? error.stderr : "";
 	const http = stderr.match(/requested URL returned error: ([45][0-9]{2})\b/)?.[1];
@@ -48,11 +49,12 @@ function gitFailure(args, error) {
 }
 
 export async function openCiPublisher(
-	{ scope, credentialPath, ghPath, home, appCredential },
+	{ scope, credentialPath, ghPath, home, appCredential, targetBranch = "dev" },
 	{ request = fetch, execute = run, requestIssuer, now } = {},
 ) {
 	const usesApp = Boolean(appCredential);
-	if ((!usesApp && !/^\/(?:opt\/homebrew|usr\/local|usr)\/bin\/gh$/.test(ghPath)) ||
+	if ((targetBranch !== "dev" && !(usesApp && targetBranch === "main")) ||
+		(!usesApp && !/^\/(?:opt\/homebrew|usr\/local|usr)\/bin\/gh$/.test(ghPath)) ||
 		!home?.startsWith("/") || !/^[\w.-]+\/[\w.-]+$/.test(scope?.repo ?? "") ||
 		(usesApp && (credentialPath !== undefined || ghPath !== undefined ||
 			appCredential.reference?.repo !== scope.repoId || appCredential.reference?.account !== scope.actorId)))
@@ -62,6 +64,10 @@ export async function openCiPublisher(
 		: { token: async () => readCiPublisherCredential(credentialPath), invalidate() {} };
 	const origin = "https://github.com/" + scope.repo + ".git";
 	const repo = "repos/" + scope.repo;
+	const targetRef = "refs/heads/" + targetBranch;
+	const refPath = repo + "/git/ref/heads/" + targetBranch;
+	const pullHead = "&base=" + targetBranch + "&head=" + encodeURIComponent(scope.repo.split("/")[0] + ":jam/integration-");
+	const pullReadPrefixes = ["all", "closed"].map(state => repo + "/pulls?state=" + state + pullHead);
 	const gitEnv = {
 		PATH: "/usr/bin:/bin",
 		HOME: home,
@@ -73,16 +79,20 @@ export async function openCiPublisher(
 	};
 	async function api(path, method = "GET", body) {
 		const suffix = path.slice(repo.length);
-		const read = (!usesApp && path === "user") || path === repo || (
+		const read = (!usesApp && path === "user") || path === repo || path === refPath || (
 			path.startsWith(repo + "/") && (
-				/^\/(?:git\/(?:trees|blobs)\/[a-f0-9]{40}|git\/ref\/heads\/dev|commits\/[\w.-]+|issues\/[1-9]\d*|collaborators\/[\w-]+\/permission|compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}|pulls\/[1-9]\d*)$/.test(suffix) ||
-				/^\/pulls\?state=(?:all|closed)&base=dev&head=[\w-]+%3Ajam%2Fintegration-[a-f0-9]{40}$/.test(suffix)
+				/^\/(?:git\/(?:trees|blobs)\/[a-f0-9]{40}|commits\/[\w.-]+|issues\/[1-9]\d*|collaborators\/[\w-]+\/permission|compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}|pulls\/[1-9]\d*)$/.test(suffix) ||
+				pullReadPrefixes.some(prefix => path.startsWith(prefix) && revision.test(path.slice(prefix.length)))
 			)
 		);
-		const publish = path === repo + "/pulls" && method === "POST" && body?.base === "dev" &&
-			/^jam\/integration-[a-f0-9]{40}$/.test(body.head);
+		const publish = path === repo + "/pulls" && method === "POST" && body?.base === targetBranch &&
+			typeof body.head === "string" && /^jam\/integration-[a-f0-9]{40}$/.test(body.head) &&
+			Object.keys(body).every(key => ["base", "head", "title", "body"].includes(key)) &&
+			(body.title === undefined || typeof body.title === "string") &&
+			(body.body === undefined || typeof body.body === "string");
 		if (!(method === "GET" && body === undefined && read) && !publish)
 			throw new Error("GitHub operation outside CI publisher scope");
+		const payload = publish ? JSON.stringify({ base: body.base, head: body.head, title: body.title, body: body.body }) : undefined;
 		const token = await credential.token(publish ? "write" : "read");
 		let response;
 		try {
@@ -93,7 +103,7 @@ export async function openCiPublisher(
 					accept: "application/vnd.github+json",
 					"content-type": "application/json",
 				},
-				body: publish ? JSON.stringify(body) : undefined,
+				body: payload,
 				redirect: "error",
 				signal: AbortSignal.timeout(30000),
 			});
@@ -107,17 +117,16 @@ export async function openCiPublisher(
 				: "Scoped GitHub publisher returned HTTP " + response.status);
 		return response.json();
 	}
-	const refPath = repo + "/git/ref/heads/dev";
-	const currentDev = await api(refPath);
+	const current = await api(refPath);
 	if (usesApp) {
 		const repository = await api(repo);
 		if (repository.id !== scope.repoId || repository.full_name !== scope.repo ||
 			repository.owner?.id !== scope.actorId || repository.private !== true ||
-			currentDev.ref !== "refs/heads/dev" || !revision.test(currentDev.object?.sha ?? ""))
-			throw Error("App publisher repository or current dev could not be verified");
+			current.ref !== targetRef || !revision.test(current.object?.sha ?? ""))
+			throw Error("App publisher repository or current " + targetBranch + " could not be verified");
 	} else {
-		await ciPublisherPreflight({ ...scope, previousDev: currentDev.object?.sha }, (path) =>
-			path === refPath ? currentDev : api(path));
+		await ciPublisherPreflight({ ...scope, previousDev: current.object?.sha }, (path) =>
+			path === refPath ? current : api(path));
 	}
 
 	async function git(cwd, args) {
@@ -130,18 +139,18 @@ export async function openCiPublisher(
 		const remote = ["ls-remote", "push"].includes(args[0]) ||
 			(args[0] === "fetch" && args[2] === "origin");
 		if (!remote) return (await local(args)).stdout.trimEnd();
-		if (!permitsGit(args))
+		if (!permitsGit(args, targetRef))
 			throw new Error("Git operation outside CI publisher scope");
 		const { stdout: origins } = await local([
 			"remote", "get-url", ...(args[0] === "push" ? ["--push"] : []), "--all", "origin",
 		]);
 		if (origins.trim() !== origin)
 			throw new Error("CI publisher origin does not match the configured repository");
-		if (usesApp && args[0] === "push" && args[3].endsWith(":refs/heads/dev")) {
-			const expected = args[1].slice("--force-with-lease=refs/heads/dev:".length);
+		if (usesApp && args[0] === "push" && args[3].endsWith(":" + targetRef)) {
+			const expected = args[1].slice(("--force-with-lease=" + targetRef + ":").length);
 			const head = args[3].slice(0, 40);
 			try { await local(["merge-base", "--is-ancestor", expected, head]); }
-			catch { throw Error("App publisher candidate is not a fast-forward of the leased dev head"); }
+			catch { throw Error("App publisher candidate is not a fast-forward of the leased " + targetBranch + " head"); }
 		}
 		const token = await credential.token(args[0] === "push" ? "write" : "read");
 		const invoke = async ({ helper, env }) => {
@@ -159,8 +168,8 @@ export async function openCiPublisher(
 				: await invoke({ helper: "!" + ghPath + " auth git-credential", env: { GH_TOKEN: token } });
 		} catch (error) {
 			credential.invalidate(token);
-			throw gitFailure(args, error);
+			throw gitFailure(args, error, targetBranch, targetRef);
 		}
 	}
-	return { api, git };
+	return { api, git, targetBranch };
 }

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { callVsemuBrowser, validateVsemuBrowserLease } from "./vsemu-browser-binding.js";
 import { nestedFilePrompt } from "./structured-stage-report.js";
 import {StructuredLedger,sandboxStructuredLedger} from "./structured-ledger.js";
 import { reviewPassed as passedReview } from "./native-role-outcome.js";
@@ -12,6 +14,7 @@ import {
 	type IntegrationEvidenceCard,
 } from "./integration-evidence.js";
 import { redExecutionTree } from "./red-execution.js";
+import { usesVsemuValidation, vsemuRecipe, vsemuTestPath } from "./vsemu-validation.js";
 import { pinDevelopmentStage } from "./development-stage.js";
 import { createWorkspaceSnapshot } from "./workspace-snapshot.js";
 import { permitted as workspacePathAllowed } from "./workspace-reader.js";
@@ -23,6 +26,8 @@ import {
 	redStaticCorrections,
 	requireAssertionRed,
 	requireGreenQuality,
+	requireVsemuAssertionRed,
+	requireVsemuGreen,
 	developmentEvidenceVersion,
 } from "./development-evidence.js";
 import { publishRoleFailure, roleStageFailure } from "./role-failure.js";
@@ -67,7 +72,7 @@ import {
 } from "./work-progress.js";
 import { checkpointRole } from "./role-checkpoint.js";
 import { NativeRoleDeferred, nativeResumeRead } from "./native-worker-wait.js";
-import type { StageRole } from "./role-harness.js";
+import { enrolledVsemuMailbox, type StageRole } from "./role-harness.js";
 import {
 	checkout,
 	CombinedValidationFailure,
@@ -104,9 +109,11 @@ import {
 	developmentContract,
 	hasAppliedDevelopmentRecovery,
 	isUnitTest,
+	originalDevelopmentContract,
 	pinDevelopmentRecovery,
 	recoveredArchitectureReceipt,
 	verifiedGovernanceProposal,
+	verifyCatalogSuccessorProposal,
 	pinDevelopmentContract,
 	prepareDevelopmentSpecification,
 	developmentProposalInstructions,
@@ -122,6 +129,7 @@ import {
 	unavailableDevelopmentEvidence,
 } from "./development-recovery.js";
 import { verifyDecisionComment } from "./material-decision.js";
+import { savedVsemuDraftSuccessor } from "./vsemu-draft-successor.js";
 
 interface ProfileRun extends WorkerScheduling {
 	redRetry?: RedRetry;
@@ -183,14 +191,26 @@ async function recheckVerdicts(state: string, proofs: readonly NativeVerdictProo
 	for (const proof of proofs) await recheckNativeVerdict(state, proof);
 }
 const independentWorkspace = (topic: Topic) =>
-	(process.env.JAM_DEVELOPMENT_V2_REPOSITORIES ?? "")
+	usesVsemuValidation(topic) || (process.env.JAM_DEVELOPMENT_V2_REPOSITORIES ?? "")
 		.split(",")
 		.map((name) => name.trim())
 		.includes(topic.repository);
 const qualityScope = (p: ProfileRun, prefix: string) =>
-	(independentWorkspace(p.topic) ? developmentEvidenceVersion + ":" : "") +
+	(usesVsemuValidation(p.topic) ? vsemuRecipe + ":" : independentWorkspace(p.topic) ? developmentEvidenceVersion + ":" : "") +
 	prefix +
 	p.issue;
+
+const topicUnitPath = (topic: Topic) => usesVsemuValidation(topic) ? vsemuTestPath : isUnitTest;
+const topicRedTree = (topic: Topic, store: string, base: string, sha: string) =>
+	redExecutionTree(store,base,sha,topicUnitPath(topic));
+const requireTopicRed = (topic: Topic, ...args: Parameters<typeof requireAssertionRed>) =>
+	(usesVsemuValidation(topic) ? requireVsemuAssertionRed : requireAssertionRed)(...args);
+function requireTopicGreen(topic: Topic, log: string, sha: string, tree?: string, artifact?: {digest: string; tree: string},
+	catalogRequired = false) {
+	return usesVsemuValidation(topic)
+		? requireVsemuGreen(log,sha,tree,artifact,catalogRequired)
+		: requireGreenQuality(log,sha,tree);
+}
 
 async function pinRecipe(
 	state: string,
@@ -388,6 +408,7 @@ async function stage(
 				input: text,
 				signal: p.signal,
 				workspaceManifest,
+				vsemuMailbox: structured || p.nativeStage?.nativeReports ? undefined : enrolledVsemuMailbox(p.topic),
 				...(controlReport ? {controlReport: true as const} : {}),
         ...(structured ? {structured, workspaceIdentity, redRetry, ...(p.nativeStage?.fileOutput ? {fileEdits} : {}), ...(filePrompt ? {filePrompt} : {})} : {}),
 				...(p.nativeStage?.nativeReports && fileEdits ? {fileEdits} : {}),
@@ -601,12 +622,14 @@ async function reviewedDesign(
 	context: string,
 	draft: string,
 	contract?: DevelopmentContract,
+	successor?: string,
 ) {
 	const typedAdvice = p.nativeStage?.nativeVerdicts && typedAdviceFor(p.topic);
+	const card = await brokerCard(p.state,p.issue,p.approval);
 	const run = await externalReview(
 		p.state,
 		p.topic,
-		[await brokerCard(p.state, p.issue, p.approval)],
+		[successor && contract ? {...card,recipeIdentity:contract.recipe.identity} : card],
 		"architecture",
 		{
 			requirements: scope,
@@ -652,6 +675,8 @@ async function reviewedDesign(
 		}
 	}
 	const notes = adviserNotes(run);
+	if (successor && !run.advice.some(reply=>reply.status==="ok" && reply.text.trim()))
+		throw Error("Vsemu draft successor requires recorded independent architecture advice");
 	if (!notes) return draft;
 	const adviserDigest = p.nativeStage?.nativeReports || p.nativeStage?.structuredReports
 		? fingerprint(JSON.stringify([run.inputDigest, run.advice]))
@@ -675,8 +700,8 @@ async function reviewedDesign(
 					45000,
 				),
 			true,
-			"architecture-final-contract-v1",
-			undefined,
+			successor ? "architecture-final-capability-"+successor : "architecture-final-contract-v1",
+			successor ? recoveredArchitectureReceipt : undefined,
 			undefined,
 			adviserDigest,
 		);
@@ -755,7 +780,7 @@ async function redTest(
 	);
 	const tests =
 		(await savedDevelopmentContract(dir))?.tests ??
-		p.card.files.filter(isUnitTest);
+		p.card.files.filter(topicUnitPath(p.topic));
 	const cards = [await brokerCard(p.state, p.issue, p.approval)];
 	if (!tests.length)
 		throw Error(
@@ -783,7 +808,7 @@ async function redTest(
 		if (baseline.sha !== project.base)
 			throw Error("TDD baseline returned an unexpected revision");
 		if (independentWorkspace(p.topic))
-			requireGreenQuality(
+			requireTopicGreen(p.topic,
 				baseline.log ?? "",
 				project.base,
 				await git(project.store, "rev-parse", project.base + "^{tree}"),
@@ -796,7 +821,7 @@ async function redTest(
 			throw Error(
 				"Saved TDD baseline differs from the assigned production base",
 			);
-		requireGreenQuality(
+		requireTopicGreen(p.topic,
 			baseline.log,
 			project.base,
 			await git(project.store, "rev-parse", project.base + "^{tree}"),
@@ -804,9 +829,9 @@ async function redTest(
 	}
 	if (saved) {
 		if (independentWorkspace(p.topic))
-			requireAssertionRed(saved.log, saved.sha, {
+			requireTopicRed(p.topic, saved.log, saved.sha, {
 				productionRevision: project.base,
-				tree: await redExecutionTree(project.store, project.base, saved.sha),
+				tree: await topicRedTree(p.topic, project.store, project.base, saved.sha),
 			});
 		return saved;
 	}
@@ -831,7 +856,7 @@ async function redTest(
 			feedback =
 				redStaticCorrections(rejected.log, rejected.sha, {
 					productionRevision: project.base,
-					tree: await redExecutionTree(
+					tree: await topicRedTree(p.topic,
 						project.store,
 						project.base,
 						rejected.sha,
@@ -904,7 +929,7 @@ async function redTest(
 			if (strict) {
 				const expected = {
 					productionRevision: project.base,
-					tree: await redExecutionTree(project.store, project.base, sha),
+					tree: await topicRedTree(p.topic, project.store, project.base, sha),
 				};
 				if (!pass && redStaticCorrections(log, sha, expected)) {
 					rejected = { sha, log };
@@ -917,7 +942,7 @@ async function redTest(
 					);
 					continue;
 				}
-				requireAssertionRed(log, sha, expected);
+				requireTopicRed(p.topic, log, sha, expected);
 			} else if (
 				!/AssertionError|ERR_ASSERTION/.test(log) ||
 				!/# fail [1-9]/.test(log)
@@ -953,7 +978,7 @@ async function reproveRefinedRed(
 	const red = await readJson<{ sha: string; log: string }>(redPath);
 	const tests =
 			(await savedDevelopmentContract(dir))?.tests ??
-			p.card.files.filter(isUnitTest),
+			p.card.files.filter(topicUnitPath(p.topic)),
 		rejectionPath = refinementRejection(p.state, p.issue, requested);
 	let rejection = await readJson<{ sha: string; log: string }>(
 		rejectionPath,
@@ -989,7 +1014,7 @@ async function reproveRefinedRed(
 		if (rejection) {
 			const feedback = redStaticCorrections(rejection.log, requested, {
 				productionRevision: project.base,
-				tree: await redExecutionTree(project.store, project.base, requested),
+				tree: await topicRedTree(p.topic, project.store, project.base, requested),
 			});
 			if (rejection.sha !== requested || !feedback)
 				throw Error(
@@ -1031,10 +1056,10 @@ async function reproveRefinedRed(
 		}
 		const expected = {
 			productionRevision: project.base,
-			tree: await redExecutionTree(project.store, project.base, sha),
+			tree: await topicRedTree(p.topic, project.store, project.base, sha),
 		};
 		if (red.sha === sha) {
-			requireAssertionRed(red.log, sha, expected);
+			requireTopicRed(p.topic, red.log, sha, expected);
 			return sha;
 		}
 		try {
@@ -1072,7 +1097,7 @@ async function reproveRefinedRed(
 				);
 				continue;
 			}
-			requireAssertionRed(error.message, sha, expected);
+			requireTopicRed(p.topic, error.message, sha, expected);
 			await atomicJson(join(dir, "tdd-red-" + red.sha + ".json"), red);
 			await atomicJson(redPath, { sha, log: error.message });
 			return sha;
@@ -1110,14 +1135,14 @@ async function prepareReview(
 			throw Error(
 				"Saved TDD baseline differs from the assigned production base",
 			);
-		requireGreenQuality(
+		requireTopicGreen(p.topic,
 			baseline.log,
 			project.base,
 			await git(project.store, "rev-parse", project.base + "^{tree}"),
 		);
-		requireAssertionRed(red.log, red.sha, {
+		requireTopicRed(p.topic, red.log, red.sha, {
 			productionRevision: project.base,
-			tree: await redExecutionTree(project.store, project.base, red.sha),
+			tree: await topicRedTree(p.topic, project.store, project.base, red.sha),
 		});
 	}
 	const validationPath = join(
@@ -1155,7 +1180,7 @@ async function prepareReview(
 			);
 			tests = result.log ?? "";
 			if (independentWorkspace(p.topic))
-				requireGreenQuality(
+				requireTopicGreen(p.topic,
 					tests,
 					sha,
 					await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -1189,7 +1214,7 @@ async function prepareReview(
 		);
 	const { tests, passing, executed, elapsedMs } = validated;
 	if (passing && independentWorkspace(p.topic))
-		requireGreenQuality(
+		requireTopicGreen(p.topic,
 			tests,
 			sha,
 			await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -1369,7 +1394,7 @@ async function reviewedImplementation(
 					},
 				));
             const correctionPass = attempt > 0 || Boolean(correction);
-            const editPaths = correctionPass ? p.card.files : p.card.files.filter((path) => !isUnitTest(path));
+            const editPaths = correctionPass ? p.card.files : p.card.files.filter((path) => !topicUnitPath(p.topic)(path));
 			proposed = repairStarted
 				? prior?.sha
 				: await implementationCommit(
@@ -1466,7 +1491,7 @@ async function reviewedImplementation(
 	let reviewPassed = false;
 	let reviewOutcome: import("./native-role-outcome.js").NativeRoleOutcome | undefined;
 		if (passing && independentWorkspace(p.topic))
-			requireGreenQuality(tests, sha);
+			requireTopicGreen(p.topic, tests, sha);
 		if (!passing) {
 			feedback =
 				"Fix the implementation until the full unit suite passes. Consultants are not called while tests fail.\n" +
@@ -1545,6 +1570,8 @@ async function reviewedImplementation(
 					signal: p.signal,
 					input: evidence.input,
 					nativeVerdict,
+					vsemuMailbox: nativeVerdict || p.nativeStage?.structuredReports || p.nativeStage?.nativeReports
+						? undefined : enrolledVsemuMailbox(p.topic),
 					...(workspace ? { workspaceManifest: workspace.manifestPath } : {}),
 				},
 				async (reason) =>
@@ -1705,6 +1732,41 @@ async function reviewSpecificationRecovery(p: ProfileRun, journal: Journal) {
 	);
 }
 
+async function reviewCatalogDraftSuccessor(p: ProfileRun, journal: Journal, scope: string) {
+	const saved=await savedVsemuDraftSuccessor(p.topic,p.state,journal,p.issue,p.signal);
+	if (!saved) return;
+	const folder=directory(p.state,p.issue);
+	const original=await originalDevelopmentContract(folder);
+	const seed=await readJson<{sha:string;dev?:string}>(join(folder,"checkout.json"));
+	if (!original || seed.sha!==original.base || seed.dev!==seed.sha)
+		throw Error("Vsemu successor lost the original checkout");
+	const project={
+		store:join(p.state,"project.git"),tree:join(p.state,"worktrees",String(p.issue)),
+		branch:"jam/issue-"+p.issue,base:seed.sha,expected:seed.dev,
+	};
+	if (await git(project.tree,"rev-parse","HEAD")!==project.base ||
+		await git(project.tree,"branch","--show-current")!==project.branch ||
+		await git(project.tree,"status","--porcelain"))
+		throw Error("Vsemu successor original worktree is no longer exact");
+	const {contract,originalDraft,input,digest}=saved;
+	const context=await projectContext(project.tree,p.card.files,p.card.task,true);
+	const evidence=reviewPacket({
+		originalDraft,approvedProofMapping:JSON.stringify(input.mapping),currentProjectEvidence:context,
+	},26000);
+	const draft=await stage(p,"architect","Resolve only the prior unsupported checks through the approved installed capability. "+
+		"Retain the prior requirement coverage and map each verbatim requirement to the approved checks. "+
+		developmentProposalInstructions(contract,p.approval)+"\n"+evidence,
+		true,"architecture-draft-capability-"+digest,"catalog-successor-draft.json");
+	const spec=await reviewedDesign(p,scope,evidence,draft,contract,digest);
+	verifyCatalogSuccessorProposal(original,contract,p.approval,originalDraft,input.mapping,spec);
+	await pinDevelopmentRecovery(folder,original,contract,digest);
+	journal.checkpointSpecification(p.issue,JSON.stringify(project));
+	recordProgress(p.state,p.issue,"draft-capability-successor:"+digest,
+		"Resumed the original approved specification with an assisted catalog capability review. Verified GitHub decision comment "+
+		saved.actor.comment+" and preserved the original draft.");
+	return {contract,project,spec};
+}
+
 export async function runDeveloperProfile(p: ProfileRun) {
 	const { card, topic, issue, state, signal } = p;
 	const dir = directory(state, issue);
@@ -1806,7 +1868,10 @@ export async function runDeveloperProfile(p: ProfileRun) {
 				);
 				return;
 			}
-			if (saved && saved !== "starting") {
+			const catalogSuccessor = saved === "starting" ? await reviewCatalogDraftSuccessor(p,progress,scope) : undefined;
+			if (catalogSuccessor) {
+				({contract,project,spec}=catalogSuccessor);
+			} else if (saved && saved !== "starting") {
 				project = JSON.parse(saved) as Project;
 				const resume = (project as Project & { correcting?: boolean })
 					.correcting;
@@ -2193,7 +2258,7 @@ export async function validateReviewedHead(
 		});
 		if (cached?.sha === sha) {
 			if (independentWorkspace(runtime.topic))
-				requireGreenQuality(
+				requireTopicGreen(runtime.topic,
 					cached.log ?? "",
 					sha,
 					await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -2222,7 +2287,7 @@ export async function validateReviewedHead(
 		if (checked.sha !== sha)
 			throw Error("Validation returned a different revision");
 		if (independentWorkspace(runtime.topic))
-			requireGreenQuality(
+			requireTopicGreen(runtime.topic,
 				checked.log ?? "",
 				sha,
 				await git(project.store, "rev-parse", sha + "^{tree}"),
@@ -2395,6 +2460,7 @@ async function diagnoseIntegration(
 				issue: entries[0]!.issue,
 				signal,
 				input,
+				vsemuMailbox: native ? undefined : enrolledVsemuMailbox(topic),
 				...(native && workspace ? { nativeVerdict: {
 					...native.batch, kind,
 					evidence: fingerprint(JSON.stringify([native.failure, input, prior])),
@@ -2603,6 +2669,169 @@ async function diagnoseIntegration(
 	}
 }
 
+export async function completeTestedIntegration(
+	state: string,
+	topic: Topic,
+	batch: string,
+	entries: readonly (Ready & ReadyBranch)[],
+	revision: string,
+	awaitDeployment: boolean,
+	signal: AbortSignal,
+	completion?: {
+		summarySuffix: string;
+		beforePatch(issue: number): Promise<void>;
+		afterClose(issue: number): Promise<void>;
+	},
+) {
+	const targetBranch = topic.continuous?.targetBranch ?? "dev";
+	const store = join(state, "project.git");
+	const candidateTree = join(state, "integration", batch, "worktree");
+	for (const e of entries) {
+		const summary =
+			"Integrated " +
+			e.sha.slice(0, 12) +
+			" into " + targetBranch + " at " +
+			revision.slice(0, 12) +
+			". The full configured test suite passed." + (completion?.summarySuffix ?? "");
+		const path = join(directory(state,e.issue),"result.json");
+		const result = {issue:e.issue,head:e.sha,dev:revision,batch,summary};
+		if (completion) {
+			await claimJson(path,result);
+			const saved = await readJson<typeof result>(path);
+			if (saved.issue!==e.issue || saved.head!==e.sha || saved.dev!==revision ||
+				saved.batch!==batch || saved.summary!==summary)
+				throw Error("Saved published result differs from its authorized integration");
+		} else {
+			await atomicJson(path,result);
+		}
+	}
+	for (const e of entries) {
+		let confirmed = (
+			await readJson<{ summary: string }>(
+				join(directory(state, e.issue), "result.json"),
+			)
+		).summary;
+		if (awaitDeployment) {
+			recordProgress(
+				state,
+				e.issue,
+				"await-site:" + revision,
+				"Integrator published tested candidate `" +
+					revision +
+					"` to " + targetBranch + ". Deployment acceptance is pending before closure.",
+			);
+			while (
+				!(await deploymentVerified(
+					state,
+					topic.repoId,
+					revision,
+					e.issue,
+				))
+			) {
+				signal.throwIfAborted();
+				await delay(2000, undefined, { signal });
+			}
+			confirmed +=
+				" The development host verified this deployed revision against the configured site acceptance checks.";
+			await atomicJson(join(directory(state, e.issue), "result.json"), {
+				issue: e.issue,
+				head: e.sha,
+				dev: revision,
+				batch,
+				summary: confirmed,
+			});
+		}
+		const resultKey = awaitDeployment
+			? await verifiedDeploymentIdentity(
+					state,
+					topic.repoId,
+					revision,
+					e.issue,
+				)
+			: undefined;
+		if (awaitDeployment && !resultKey)
+			throw Error("Deployed result identity requires reconciliation");
+		const integrated = "integrated:" + revision;
+		recordProgress(state, e.issue, integrated, confirmed, {
+			purpose: "integration",
+			markdown:
+				"# Integration result\n\n" +
+				confirmed +
+				"\n\nFeature head: `" +
+				e.sha +
+				"`\n\nIntegrated revision: `" +
+				revision +
+				"`",
+		});
+		await confirmedProgress(state, topic, e.issue, integrated);
+		const closurePath = join(directory(state,e.issue),"closed.json");
+		const existing = completion && await readJson<{issue:number;head:string;dev:string}>(closurePath)
+			.catch((error: NodeJS.ErrnoException)=>{ if (error.code!=="ENOENT") throw error; });
+		if (existing && (existing.issue!==e.issue || existing.head!==e.sha || existing.dev!==revision))
+			throw Error("Saved closure belongs to a different checked result");
+		if (!existing)
+			await completeCard(topic, e.issue, confirmed, resultKey ?? integrated,
+				completion && {beforePatch:()=>completion.beforePatch(e.issue),verifyClosed:()=>completion.afterClose(e.issue)});
+		else
+			await completion?.afterClose(e.issue);
+		const closure = {issue:e.issue,head:e.sha,dev:revision,verifiedAt:new Date().toISOString()};
+		if (completion) {
+			await claimJson(closurePath,closure);
+			const stored = await readJson<typeof closure>(closurePath);
+			if (stored.issue!==e.issue || stored.head!==e.sha || stored.dev!==revision)
+				throw Error("Saved closure belongs to a different checked result");
+		} else {
+			await atomicJson(closurePath,closure);
+		}
+	}
+	if (independentWorkspace(topic)) {
+		const batchCleanup = await cleanDevelopmentCandidate(
+			state,
+			batch,
+			revision,
+			entries.map((e) => ({ issue: e.issue, head: e.sha })),
+		);
+		for (const e of entries) {
+			const cleanup = await cleanDevelopmentTask({
+				state,
+				issue: e.issue,
+				head: e.sha,
+				dev: revision,
+				store,
+				tree: e.project.tree,
+				branch: e.branch,
+			});
+			const identity = "cleaner-complete:" + revision;
+			recordProgress(
+				state,
+				e.issue,
+				identity,
+				cleanup.summary ?? "Cleanup completed; see the detailed report.",
+				{
+					purpose: "cleanup",
+					markdown: cleanup.markdown! + "\n" + batchCleanup.markdown,
+				},
+			);
+			await confirmedProgress(state, topic, e.issue, identity);
+		}
+	} else {
+		for (const e of entries) {
+			if (await realpath(e.project.tree).catch(() => undefined)) {
+				if (
+					(await git(e.project.tree, "status", "--porcelain")) ||
+					(await git(e.project.tree, "rev-parse", "HEAD")) !== e.sha
+				)
+					throw Error("Task worktree changed after handoff");
+				await git(store, "worktree", "remove", e.project.tree);
+			}
+			if (await git(store, "branch", "--list", e.branch))
+				await git(store, "update-ref", "-d", "refs/heads/" + e.branch, e.sha);
+		}
+		if (await realpath(candidateTree).catch(() => undefined))
+			await git(store, "worktree", "remove", candidateTree);
+	}
+}
+
 export async function integrateReady(
 	runtime: TopicRuntime,
 	signal: AbortSignal,
@@ -2612,6 +2841,7 @@ export async function integrateReady(
 	checkNativeReports?: (entries: readonly (Ready & ReadyBranch)[]) => Promise<void>,
 ) {
 	const { state, topic, journal } = runtime;
+	const targetBranch = topic.continuous?.targetBranch ?? "dev";
 	const dir = join(state, "integration", batch.id);
 	const marker = join(dir, "candidate.json");
 	const candidateTree = join(dir, "worktree");
@@ -2643,6 +2873,10 @@ export async function integrateReady(
 				return { ...head, ...ready };
 			}),
 		);
+		const catalogCapability = usesVsemuValidation(topic) ? (await Promise.all(entries.map(
+			async ({ issue }) => (await savedDevelopmentContract(directory(state, issue)))?.recipe.capability,
+		))).find(Boolean) : undefined;
+		const catalogRequired = Boolean(catalogCapability);
 		const nativeMembers = entries.filter(entry => journal.db.prepare(
 			"SELECT 1 FROM intake WHERE issue=? AND action='task' AND nativeVerdicts=1").get(entry.issue));
 		if (nativeMembers.length && (nativeMembers.length !== entries.length || !reviewTransport))
@@ -2684,6 +2918,7 @@ export async function integrateReady(
 		const publishReceipt = join(dir, "published.json");
 		let publication = await readJson<{
 			sha: string;
+			artifact?: {digest: string; tree: string};
 			awaitDeployment?: boolean;
 		}>(publishReceipt).catch((e: NodeJS.ErrnoException) => {
 			if (e.code !== "ENOENT") throw e;
@@ -2695,6 +2930,10 @@ export async function integrateReady(
 		).catch((e: NodeJS.ErrnoException) => {
 			if (e.code !== "ENOENT") throw e;
 		});
+		if (usesVsemuValidation(topic) && (pending || publication) &&
+			(!pending?.artifact || (publication && (publication.artifact?.digest !== pending.artifact.digest ||
+				publication.artifact?.tree !== pending.artifact.tree))))
+			throw Error("Vsemu publication requires its exact reviewed artifact");
 		const publicationProofs = pending?.nativeVerdicts;
 		if (members.length && (pending || publication)) {
 			const verdict = publicationProofs?.at(-1);
@@ -2725,7 +2964,7 @@ export async function integrateReady(
 					)
 				)
 					throw Error(
-						"Dev publication requires reconciliation with the original intent",
+						"Publication to " + targetBranch + " requires reconciliation with the original intent",
 					);
 				const { nativeVerdicts: _proofs, ...pendingRequest } = pending;
 				publication = await exchange(
@@ -2733,9 +2972,12 @@ export async function integrateReady(
 					{ ...pendingRequest, action: "publication-status" },
 					signal,
 				);
-				if (publication.sha !== candidate.sha)
+				if (publication.sha !== candidate.sha ||
+					(usesVsemuValidation(topic) && (!pending.artifact ||
+						publication.artifact?.digest !== pending.artifact.digest ||
+						publication.artifact?.tree !== pending.artifact.tree)))
 					throw Error(
-						"Dev publication requires reconciliation with the confirmed revision",
+						"Publication to " + targetBranch + " requires reconciliation with the confirmed revision",
 					);
 				await atomicJson(publishReceipt, publication);
 			}
@@ -2745,7 +2987,7 @@ export async function integrateReady(
 			(pending && pending.expected !== (seed.dev ?? ""))
 		) {
 			throw Error(
-				"Dev publication requires reconciliation with the current branch",
+				"Publication requires reconciliation with current " + targetBranch,
 			);
 		}
 		const verifyBatchDependencies = async () => {
@@ -2919,13 +3161,14 @@ export async function integrateReady(
 					},
 				));
 			if (!tested) return;
-			await atomicJson(join(dir, "tests.json"), tested);
 			if (independentWorkspace(topic))
-				requireGreenQuality(
-					tested.log ?? "",
-					candidate.sha,
+				requireTopicGreen(
+					topic, tested.log ?? "", candidate.sha,
 					await git(store, "rev-parse", candidate.sha + "^{tree}"),
+					tested.artifact,
+					catalogRequired,
 				);
+			await atomicJson(join(dir, "tests.json"), tested);
 			const workspacePath = join(
 				dir,
 				"review-workspace-" + queue.reviewRound(batch.id) + ".json",
@@ -2969,6 +3212,17 @@ export async function integrateReady(
 				? subject(fingerprint(await readFile(pinnedWorkspace!.manifestPath, "utf8")),
 					fingerprint(JSON.stringify([req, tested])))
 				: undefined;
+			const vsemuBrowser = await (async () => {
+				if (!usesVsemuValidation(topic)) return;
+				if (!tested.artifact || !pinnedWorkspace) throw Error("The Vsemu Integrator requires the verified candidate artifact");
+				const scoped=await exchange(store,{...req,action:"candidate-browser",
+					scope:"integrator-browser:"+batch.id+":"+randomUUID(),artifact:tested.artifact},signal);
+				if (scoped.sha!==candidate!.sha || !scoped.candidateBrowser ||
+					Boolean(scoped.candidateBrowser.catalog)!==catalogRequired)
+					throw Error("Missing scoped Vsemu Integrator browser lease for the required checks");
+				return {repoId:topic.repoId,repository:topic.repository,revision:candidate!.sha,artifact:tested.artifact,
+					lease:validateVsemuBrowserLease(scoped.candidateBrowser,candidate!.sha,tested.artifact)};
+			})();
 			const review = await mandatoryReview(
 				{
 					role: "integrator",
@@ -2978,6 +3232,7 @@ export async function integrateReady(
 					issue: entries[0]!.issue,
 					issues: entries.map((e) => e.issue),
 					revision: candidate.sha,
+					vsemuBrowser,
 					evidenceRound: round,
 					nativeVerdict,
 					signal,
@@ -2988,7 +3243,7 @@ export async function integrateReady(
 							}
 						: {}),
 					input:
-						"You are deciding whether to publish this exact tested candidate to dev. Evaluate implementation, test outcomes, and proposed integration. Return PASS or FAIL on the first line, followed by reasons. After approval the publisher reruns the suite, creates a PR targeting dev for the exact candidate, performs the guarded fast-forward dev push, and verifies GitHub reports that PR merged. PR and merge receipts are publication results, not prerequisites for this approval. Closing the issue and cleanup also follow publication." +
+						`You are deciding whether to publish this exact tested candidate to ${targetBranch}. Evaluate implementation, test outcomes, and proposed integration. Return PASS or FAIL on the first line, followed by reasons. After approval the publisher reruns the suite, creates a PR targeting ${targetBranch} for the exact candidate, performs the guarded fast-forward ${targetBranch} push, and verifies GitHub reports that PR merged. PR and merge receipts are publication results, not prerequisites for this approval. Closing the issue and cleanup also follow publication.` +
 						(req.cards.some((card) => card.recipeIdentity)
 							? " " + scopedSpecificationReview.trimEnd()
 							: "") +
@@ -3066,7 +3321,14 @@ export async function integrateReady(
 						);
 				},
 				reviewTransport,
-			);
+			).finally(async()=>{
+				if (vsemuBrowser) await callVsemuBrowser(vsemuBrowser.lease,"close").catch(()=>{});
+			});
+			if (vsemuBrowser && (review.browserEvidence?.revision!==vsemuBrowser.revision ||
+				review.browserEvidence?.artifact!==vsemuBrowser.artifact.digest ||
+				review.browserEvidence?.navigated!==true || review.browserEvidence?.snapshot!==true ||
+				(catalogRequired && review.browserEvidence.catalog!=="home-family-draft-navigation")))
+				throw Error("The original native Integrator browser evidence is missing");
 			const batchPassed = passedReview(review.output, review.outcome);
 			await atomicJson(join(dir, "integrator.json"), review);
 			for (const e of entries)
@@ -3082,7 +3344,7 @@ export async function integrateReady(
 						candidate.sha +
 						"`. Next: " +
 						(batchPassed
-							? "guarded dev publication."
+							? "guarded " + targetBranch + " publication."
 							: "failure diagnosis."),
 					{
 						purpose: "review",
@@ -3109,157 +3371,68 @@ export async function integrateReady(
 			await verifyApproval();
 			await verifyBatchDependencies();
 			await checkNativeReports?.(entries);
-			const publish = { action: "publish" as const, ...req };
+			const publish = { action: "publish" as const, ...req, ...(tested.artifact ? {artifact:tested.artifact} : {}) };
 			const nativeVerdicts = review.nativeProof && [...proofs, review.nativeProof];
 			if (nativeVerdict && !nativeVerdicts)
 				throw Error("Native batch PASS has no original authority");
 			if (nativeVerdicts) await recheckVerdicts(state, nativeVerdicts);
 			await atomicJson(join(dir, "publication-intent.json"), { ...publish, ...(nativeVerdicts ? { nativeVerdicts } : {}) });
 			publication = await exchange(store, publish, signal);
-			if (publication.sha !== candidate.sha)
-				throw Error("Publisher returned a different dev revision");
+			if (publication.sha !== candidate.sha ||
+				(usesVsemuValidation(topic) && (publication.artifact?.digest !== tested.artifact?.digest ||
+					publication.artifact?.tree !== tested.artifact?.tree)))
+				throw Error("Publisher returned a different " + targetBranch + " revision or artifact");
 			await atomicJson(publishReceipt, publication);
 			published = true;
 		}
+
+		if (usesVsemuValidation(topic)) {
+			const activationReceipt = join(dir,"dev-activated.json");
+			const existing = await readJson<NonNullable<Awaited<ReturnType<typeof exchange>>["devActivation"]>>(activationReceipt)
+				.catch((error:NodeJS.ErrnoException) => { if (error.code!=="ENOENT") throw error; });
+			const activation = existing && !catalogRequired ? existing : await (async()=>{
+				const intent = await readJson<Parameters<typeof exchange>[1] & {nativeVerdicts?: NativeVerdictProof[]}>(
+					join(dir,"publication-intent.json"));
+				const {nativeVerdicts:_proofs, ...request} = intent;
+				return (await exchange(store,{...request,
+					action:existing ? "verify-vsemu-dev" : "activate-vsemu-dev"},signal)).devActivation;
+			})();
+			if (!activation || activation.sha!==publication?.sha || activation.digest!==publication?.artifact?.digest ||
+				activation.sha!==candidate?.sha)
+				throw Error("Vsemu Dev activation requires reconciliation with the confirmed publication");
+			if (catalogRequired) {
+				const proof=activation.proof;
+				const expected=publication.artifact;
+				if (!proof || !expected || proof.version!==1 || proof.batch!==batch.id ||
+					proof.generation!==topic.continuous?.generation || proof.capability!==catalogCapability ||
+					proof.sha!==candidate.sha || proof.artifact?.tree!==expected.tree ||
+					proof.artifact?.digest!==expected.digest || proof.target!==
+						"releases/jam-"+candidate.sha+"-"+expected.digest.slice(0,16)+"/dist" ||
+					proof.evidence?.catalog?.version!==1 || proof.evidence.catalog.revision!==candidate.sha ||
+					proof.evidence.catalog.tree!==expected.tree || proof.evidence.catalog.artifact!==expected.digest ||
+					proof.evidence.catalog.check!=="home-family-draft-navigation" ||
+					!/^[a-f0-9]{64}$/.test(proof.evidence.served))
+					throw Error("Profile broker: Vsemu Dev verification hold: missing exact served catalog proof");
+				if (existing && JSON.stringify(existing)!==JSON.stringify(activation))
+					throw Error("Profile broker: Vsemu Dev verification hold: the recorded served proof changed");
+			}
+			if (!existing) await atomicJson(activationReceipt,activation);
+		}
+
 		await checkNativeReports?.(entries);
 		if (members.length) {
 			const intent = await readJson<{ nativeVerdicts: NativeVerdictProof[] }>(join(dir, "publication-intent.json"));
 			await recheckVerdicts(state, intent.nativeVerdicts);
 		}
-		for (const e of entries) {
-			const summary =
-				"Integrated " +
-				e.sha.slice(0, 12) +
-				" into dev at " +
-				candidate!.sha.slice(0, 12) +
-				". The full configured test suite passed.";
-			await atomicJson(join(directory(state, e.issue), "result.json"), {
-				issue: e.issue,
-				head: e.sha,
-				dev: candidate!.sha,
-				batch: batch.id,
-				summary,
-			});
-		}
-		for (const e of entries) {
-			let confirmed = (
-				await readJson<{ summary: string }>(
-					join(directory(state, e.issue), "result.json"),
-				)
-			).summary;
-			if (publication?.awaitDeployment) {
-				recordProgress(
-					state,
-					e.issue,
-					"await-site:" + candidate!.sha,
-					"Integrator published tested candidate `" +
-						candidate!.sha +
-						"` to dev. Deployment acceptance is pending before closure.",
-				);
-				while (
-					!(await deploymentVerified(
-						state,
-						topic.repoId,
-						candidate!.sha,
-						e.issue,
-					))
-				) {
-					signal.throwIfAborted();
-					await delay(2000, undefined, { signal });
-				}
-				confirmed +=
-					" The development host verified this deployed revision against the configured site acceptance checks.";
-				await atomicJson(join(directory(state, e.issue), "result.json"), {
-					issue: e.issue,
-					head: e.sha,
-					dev: candidate!.sha,
-					batch: batch.id,
-					summary: confirmed,
-				});
-			}
-			const resultKey = publication?.awaitDeployment
-				? await verifiedDeploymentIdentity(
-						state,
-						topic.repoId,
-						candidate!.sha,
-						e.issue,
-					)
-				: undefined;
-			if (publication?.awaitDeployment && !resultKey)
-				throw Error("Deployed result identity requires reconciliation");
-			const integrated = "integrated:" + candidate!.sha;
-			recordProgress(state, e.issue, integrated, confirmed, {
-				purpose: "integration",
-				markdown:
-					"# Integration result\n\n" +
-					confirmed +
-					"\n\nFeature head: `" +
-					e.sha +
-					"`\n\nIntegrated revision: `" +
-					candidate!.sha +
-					"`",
-			});
-			await confirmedProgress(state, topic, e.issue, integrated);
-			await completeCard(topic, e.issue, confirmed, resultKey ?? integrated);
-			await atomicJson(join(directory(state, e.issue), "closed.json"), {
-				issue: e.issue,
-				head: e.sha,
-				dev: candidate!.sha,
-				verifiedAt: new Date().toISOString(),
-			});
-		}
-		if (independentWorkspace(topic)) {
-			const batchCleanup = await cleanDevelopmentCandidate(
-				state,
-				batch.id,
-				candidate!.sha,
-				entries.map((e) => ({ issue: e.issue, head: e.sha })),
-			);
-			for (const e of entries) {
-				const cleanup = await cleanDevelopmentTask({
-					state,
-					issue: e.issue,
-					head: e.sha,
-					dev: candidate!.sha,
-					store,
-					tree: e.project.tree,
-					branch: e.branch,
-				});
-				const identity = "cleaner-complete:" + candidate!.sha;
-				recordProgress(
-					state,
-					e.issue,
-					identity,
-					cleanup.summary ?? "Cleanup completed; see the detailed report.",
-					{
-						purpose: "cleanup",
-						markdown: cleanup.markdown! + "\n" + batchCleanup.markdown,
-					},
-				);
-				await confirmedProgress(state, topic, e.issue, identity);
-			}
-		} else {
-			for (const e of entries) {
-				if (await realpath(e.project.tree).catch(() => undefined)) {
-					if (
-						(await git(e.project.tree, "status", "--porcelain")) ||
-						(await git(e.project.tree, "rev-parse", "HEAD")) !== e.sha
-					)
-						throw Error("Task worktree changed after handoff");
-					await git(store, "worktree", "remove", e.project.tree);
-				}
-				if (await git(store, "branch", "--list", e.branch))
-					await git(store, "update-ref", "-d", "refs/heads/" + e.branch, e.sha);
-			}
-			if (await realpath(candidateTree).catch(() => undefined))
-				await git(store, "worktree", "remove", candidateTree);
-		}
+		await completeTestedIntegration(state, topic, batch.id, entries, candidate!.sha,
+			Boolean(publication?.awaitDeployment), signal);
 		queue.finish(batch.id, "integrated");
 		journal.wakeDependencies();
 	} catch (err) {
 		const error = err instanceof Error ? err.message : "Integration failed";
 		await atomicJson(join(dir, "failure.json"), { error, published });
-		if (error.startsWith("Deployed acceptance failed for ")) {
+		if (error.startsWith("Deployed acceptance failed for ") ||
+			error.startsWith("Profile broker: Vsemu Dev verification hold: ")) {
 			queue.finish(batch.id, "failed");
 			for (const entry of batch.entries) {
 				recordProgress(
@@ -3272,7 +3445,7 @@ export async function integrateReady(
 			}
 			return;
 		}
-		// Preserve active state on uncertain publication and recover against remote dev after restart.
+		// Preserve active state on uncertain publication and recover against the publication branch after restart.
 		if (signal.aborted) return;
 		if (err instanceof ProfileLookupUnavailable) {
 			await delay(10000, undefined, { signal }).catch(() => {});

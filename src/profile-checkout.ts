@@ -1,8 +1,13 @@
 import { atomicJson, claimJson, readJson } from "./storage.js";
+import { brokerRequestId, orderJsonFields } from "./continuous-task.js";
+import { continuousSeedRetry, recordContinuousTaskRequest } from "./continuous-task-ledger.js";
+import type { VsemuBrowserLease } from "./vsemu-browser-binding.js";
 import type { TaskApproval } from "./task-approval.js";
+import { constants } from "node:fs";
 import { execFile } from "node:child_process";
 import {
 	mkdir,
+	open,
 	readFile,
 	writeFile,
 	rename,
@@ -79,6 +84,9 @@ interface Request {
 	action:
 		| "project-profile"
 		| "publication-status"
+		| "activate-vsemu-dev"
+		| "verify-vsemu-dev"
+		| "candidate-browser"
 		| "seed"
 		| "test-red"
 		| "test-head"
@@ -92,6 +100,8 @@ interface Request {
 	sha?: string;
 	base?: string;
 	expected?: string;
+	seedRecovery?: string;
+	artifact?: {digest: string; tree: string};
 	cards?: { issue: number; approval: TaskApproval; recipeIdentity?: string }[];
 }
 export interface WorkspaceInspection {
@@ -192,6 +202,7 @@ export function requireWorkspaceInspection(
 	}
 }
 export interface BrokerResult {
+	bundle?: {sha256: string; size: number};
 	sha: string;
 	markdown?: string;
 	owner?: string;
@@ -200,6 +211,22 @@ export interface BrokerResult {
 	advice?: Advice[];
 	inspection?: WorkspaceInspection;
 	dev?: string;
+	artifact?: {digest: string; tree: string};
+	candidateBrowser?: VsemuBrowserLease;
+	devActivation?: {
+		sha: string;
+		digest: string;
+		alreadyActive?: true;
+		previous?: string | null;
+		proof?: {
+			version: 1; batch: string; generation: number; capability: string;
+			sha: string; artifact: { digest: string; tree: string }; target: string;
+			evidence: {
+				catalog: { version: 1; revision: string; tree: string; artifact: string; check: string };
+				served: string;
+			};
+		};
+	};
 	tests?: string[];
 	log?: string;
 	alreadyPublished?: boolean;
@@ -251,14 +278,6 @@ const present = async (path: string) =>
 		},
 	);
 
-function canonical(key: string, value: unknown): unknown {
-	if (value && typeof value === "object" && !Array.isArray(value)) {
-		return Object.fromEntries(
-			Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-		);
-	}
-	return value;
-}
 
 async function promote(source: string, destination: string) {
 	try {
@@ -275,7 +294,34 @@ async function promote(source: string, destination: string) {
 }
 
 export const brokerReplyFingerprint = (reply: unknown) =>
-	createHash("sha256").update(JSON.stringify(reply, canonical)).digest("hex");
+	createHash("sha256").update(JSON.stringify(reply, orderJsonFields)).digest("hex");
+
+async function copyVerifiedSeedBundle(path: string, destination: string, proof: NonNullable<BrokerResult["bundle"]>) {
+	if (!Number.isSafeInteger(proof.size) || proof.size<1 || proof.size>128*1024*1024 ||
+		!/^[a-f0-9]{64}$/.test(proof.sha256)) throw Error("Invalid publisher seed bundle proof");
+	const fd=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+	try {
+		const before=await fd.stat({bigint:true});
+		if (!before.isFile() || before.nlink!==1n || before.uid!==0n || (before.mode & 0o022n) ||
+			before.size!==BigInt(proof.size)) throw Error("Unsafe publisher seed bundle");
+		let size=0;
+		const hash=createHash("sha256");
+		const copy=await open(destination,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
+		try {
+			for await (const chunk of fd.createReadStream({autoClose:false,highWaterMark:64*1024})) {
+				size+=chunk.length;
+				if (size>proof.size) throw Error("Publisher seed bundle changed");
+				hash.update(chunk);
+				await copy.writeFile(chunk);
+			}
+			const after=await fd.stat({bigint:true});
+			if (size!==proof.size || after.ctimeNs!==before.ctimeNs || hash.digest("hex")!==proof.sha256 ||
+				(await copy.stat()).size!==size)
+				throw Error("Publisher seed bundle differs from its verified proof");
+			await copy.sync();
+		} finally {await copy.close();}
+	} finally {await fd.close();}
+}
 
 export class CombinedValidationFailure extends Error {
 	constructor(
@@ -300,20 +346,12 @@ export async function exchange(
 		process.env.JAM_PROFILE_EXCHANGE ?? "/var/lib/jam-profile-exchange";
 	// Unscoped seeds deliberately read current remote state during integration reconciliation.
 	const durable =
-		!["project-profile", "publication-status"].includes(request.action) &&
+		!["project-profile", "publication-status", "activate-vsemu-dev", "verify-vsemu-dev"].includes(request.action) &&
 		(request.action !== "seed" || Boolean(request.scope));
 	const digest = createHash("sha256")
-		.update(JSON.stringify(request, canonical))
+		.update(JSON.stringify(request, orderJsonFields))
 		.digest("hex");
-	const id = durable
-		? [
-				digest.slice(0, 8),
-				digest.slice(8, 12),
-				digest.slice(12, 16),
-				digest.slice(16, 20),
-				digest.slice(20, 32),
-			].join("-")
-		: randomUUID();
+	const id = durable ? brokerRequestId(digest) : randomUUID();
 	const dir = join(root, id),
 		stage = join(root, ".prepared-" + id);
 	const ledger = join(dirname(repository), "broker-requests", digest);
@@ -384,6 +422,7 @@ export async function exchange(
 		if (onSubmitted) onSubmitted(await submission(), true);
 		return value(previous);
 	}
+	recordContinuousTaskRequest(join(dirname(repository), "intake.sqlite"), request);
 	if (!(await present(dir))) {
 		if (!(await present(stage))) {
 			if (durable && (await present(intent))) {
@@ -397,7 +436,7 @@ export async function exchange(
 			}
 			const temp = await mkdtemp(join(root, ".preparing-"));
 			try {
-				if (request.sha) {
+				if (request.sha && !["activate-vsemu-dev","verify-vsemu-dev"].includes(request.action)) {
 					const tmp = join(temp, "export");
 					await git(temp, "init", "--bare", "export");
 					await git(tmp, "fetch", "--no-tags", repository, request.sha);
@@ -596,13 +635,24 @@ export async function exchange(
 				});
 			}
 			if (result.ok && request.action === "seed") {
-				await git(
-					repository,
-					"fetch",
-					"--no-tags",
-					join(dir, "seed.bundle"),
-					"+refs/heads/seed:refs/remotes/profile/seed",
-				);
+				const bundle=join(dir,"seed.bundle");
+				const value=result.value;
+				if (request.seedRecovery && (value?.sha!==request.expected || value?.dev!==request.expected || !value?.bundle))
+					throw Error("Recovered seed does not match its authorized main revision");
+				const ref="refs/remotes/profile/seed";
+				const fetch=(path: string) => git(repository,"fetch","--no-tags",path,"+refs/heads/seed:"+ref);
+				if (value?.bundle) {
+					const privateStage=await mkdtemp(join(repository,".verified-seed-"));
+					try {
+						const checked=join(privateStage,"seed.bundle");
+						await copyVerifiedSeedBundle(bundle,checked,value.bundle);
+						if (await git(repository,"bundle","list-heads",checked)!==value.sha+" refs/heads/seed")
+							throw Error("Publisher seed bundle advertises a different revision");
+						await fetch(checked);
+						if (await git(repository,"rev-parse",ref)!==value.sha)
+							throw Error("Fetched seed differs from the broker's verified revision");
+					} finally {await rm(privateStage,{recursive:true,force:true});}
+				} else await fetch(bundle);
 				// A scoped checkout must remain reachable even if later fresh seeds move the shared ref.
 				if (durable && result.value?.sha)
 					await git(
@@ -658,7 +708,8 @@ export async function checkout(
 	if (!seed) {
 		seed = await exchange(
 			store,
-			{ action: "seed", repo, scope: "issue:" + issue },
+			{ action: "seed", repo, scope: "issue:" + issue,
+				...continuousSeedRetry(join(state,"intake.sqlite"),repo,issue) },
 			signal,
 		);
 		await atomicJson(path, seed);

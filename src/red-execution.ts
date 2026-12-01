@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const run = promisify(execFile);
-const unitPath = (path: string) =>
+const defaultUnitPath = (path: string) =>
 	/^(?:test|tests)\/.*\.test\.[cm]?[jt]s$/.test(path);
 export async function redExecutionTree(
 	store: string,
 	base: string,
 	testRevision: string,
+	unitPath = defaultUnitPath,
 ): Promise<string> {
 	if (![base, testRevision].every((value) => /^[a-f0-9]{40}$/.test(value)))
 		throw Error("Invalid RED execution revision");

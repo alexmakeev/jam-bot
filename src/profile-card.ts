@@ -38,12 +38,14 @@ function allowedFiles(text: string) {
 }
 
 // GitHub Task assignment carries authorization. These optional hints only choose the bounded work.
-export function parseTaskCard(
+export type TaskClassSource = "label" | "declaration" | "files" | "default";
+
+export function resolveTaskCard(
 	title: string,
 	body: string,
 	labelKind?: ProfileKind,
 	defaultKind: ProfileKind = "development",
-): ProfileCard | undefined {
+): { card: ProfileCard; classSource: TaskClassSource } | undefined {
 	if (body.length > 8192 || title.length > 256 || !title.trim()) return;
 	let text = body.replaceAll("\r\n", "\n").trim();
 	if (text.startsWith(legacyHeader + "\n"))
@@ -100,12 +102,24 @@ export function parseTaskCard(
 	const task = lines.join("\n").trim() || title.trim();
 	if (task.length > 6000) return;
 	return {
-		kind,
-		task,
-		files: files ?? [],
-		...(designer ? { designer } : {}),
-		...(dependencies ? { dependencies } : {}),
+		card: {
+			kind,
+			task,
+			files: files ?? [],
+			...(designer ? { designer } : {}),
+			...(dependencies ? { dependencies } : {}),
+		},
+		classSource: labelKind ? "label" : declared ? "declaration" : files?.length ? "files" : "default",
 	};
+}
+
+export function parseTaskCard(
+	title: string,
+	body: string,
+	labelKind?: ProfileKind,
+	defaultKind?: ProfileKind,
+): ProfileCard | undefined {
+	return resolveTaskCard(title, body, labelKind, defaultKind)?.card;
 }
 
 // Read historical experimental cards without treating their text as authorization.

@@ -218,7 +218,7 @@ export async function decisionEvidence(
 		event.title,
 		event.body,
 		event.kind,
-		topic.defaultClass,
+		topic.continuous?.defaultClass ?? topic.defaultClass,
 	)?.task;
 	const lines = instructions(event.body);
 	const proven =
