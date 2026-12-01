@@ -603,18 +603,16 @@ export class Journal {
 	}
 
 	wakeDependencies(delivery?: string) {
-		this.transaction(() => {
-			if (
-				delivery &&
-				!this.db
-					.prepare("INSERT OR IGNORE INTO dependency_wakeup_events VALUES(?)")
-					.run(delivery).changes
-			)
-				return;
-			this.db.exec(
-				"UPDATE dependency_wakeup SET epoch=epoch+1 WHERE singleton=1",
-			);
-		});
+		this.transaction(() => this.wakeDependenciesInTransaction(delivery));
+	}
+
+	wakeDependenciesInTransaction(delivery?: string) {
+		if (
+			delivery &&
+			!this.db.prepare("INSERT OR IGNORE INTO dependency_wakeup_events VALUES(?)").run(delivery).changes
+		)
+			return;
+		this.db.exec("UPDATE dependency_wakeup SET epoch=epoch+1 WHERE singleton=1");
 	}
 
 	waitForDependencies(delivery: string, reason: string) {

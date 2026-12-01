@@ -160,6 +160,7 @@ export async function completeCard(
 	issue: number,
 	summary: string,
 	existingResult?: string,
+	beforePatch?: () => Promise<void>,
 ) {
 	const api = await issueClient(topic.repository, topic.installation);
 	const path = "/issues/" + issue;
@@ -184,8 +185,10 @@ export async function completeCard(
 			issue,
 			issueComment("completion", summary),
 		);
-	if ((await api(path)).state !== "closed")
+	if ((await api(path)).state !== "closed") {
+		await beforePatch?.();
 		await api(path, "PATCH", { state: "closed", state_reason: "completed" });
+	}
 	const closed = await api(path);
 	if (closed.state !== "closed" || closed.state_reason !== "completed")
 		throw Error("Issue closure requires reconciliation");

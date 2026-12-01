@@ -2669,6 +2669,168 @@ async function diagnoseIntegration(
 	}
 }
 
+export async function completeTestedIntegration(
+	state: string,
+	topic: Topic,
+	batch: string,
+	entries: readonly (Ready & ReadyBranch)[],
+	revision: string,
+	awaitDeployment: boolean,
+	signal: AbortSignal,
+	completion?: {
+		summarySuffix: string;
+		beforePatch(issue: number): Promise<void>;
+		afterClose(issue: number): Promise<void>;
+	},
+) {
+	const targetBranch = topic.continuous?.targetBranch ?? "dev";
+	const store = join(state, "project.git");
+	const candidateTree = join(state, "integration", batch, "worktree");
+	for (const e of entries) {
+		const summary =
+			"Integrated " +
+			e.sha.slice(0, 12) +
+			" into " + targetBranch + " at " +
+			revision.slice(0, 12) +
+			". The full configured test suite passed." + (completion?.summarySuffix ?? "");
+		const path = join(directory(state,e.issue),"result.json");
+		const result = {issue:e.issue,head:e.sha,dev:revision,batch,summary};
+		if (completion) {
+			await claimJson(path,result);
+			const saved = await readJson<typeof result>(path);
+			if (saved.issue!==e.issue || saved.head!==e.sha || saved.dev!==revision ||
+				saved.batch!==batch || saved.summary!==summary)
+				throw Error("Saved published result differs from its authorized integration");
+		} else {
+			await atomicJson(path,result);
+		}
+	}
+	for (const e of entries) {
+		let confirmed = (
+			await readJson<{ summary: string }>(
+				join(directory(state, e.issue), "result.json"),
+			)
+		).summary;
+		if (awaitDeployment) {
+			recordProgress(
+				state,
+				e.issue,
+				"await-site:" + revision,
+				"Integrator published tested candidate `" +
+					revision +
+					"` to " + targetBranch + ". Deployment acceptance is pending before closure.",
+			);
+			while (
+				!(await deploymentVerified(
+					state,
+					topic.repoId,
+					revision,
+					e.issue,
+				))
+			) {
+				signal.throwIfAborted();
+				await delay(2000, undefined, { signal });
+			}
+			confirmed +=
+				" The development host verified this deployed revision against the configured site acceptance checks.";
+			await atomicJson(join(directory(state, e.issue), "result.json"), {
+				issue: e.issue,
+				head: e.sha,
+				dev: revision,
+				batch,
+				summary: confirmed,
+			});
+		}
+		const resultKey = awaitDeployment
+			? await verifiedDeploymentIdentity(
+					state,
+					topic.repoId,
+					revision,
+					e.issue,
+				)
+			: undefined;
+		if (awaitDeployment && !resultKey)
+			throw Error("Deployed result identity requires reconciliation");
+		const integrated = "integrated:" + revision;
+		recordProgress(state, e.issue, integrated, confirmed, {
+			purpose: "integration",
+			markdown:
+				"# Integration result\n\n" +
+				confirmed +
+				"\n\nFeature head: `" +
+				e.sha +
+				"`\n\nIntegrated revision: `" +
+				revision +
+				"`",
+		});
+		await confirmedProgress(state, topic, e.issue, integrated);
+		const closurePath = join(directory(state,e.issue),"closed.json");
+		const existing = completion && await readJson<{issue:number;head:string;dev:string}>(closurePath)
+			.catch((error: NodeJS.ErrnoException)=>{ if (error.code!=="ENOENT") throw error; });
+		if (existing && (existing.issue!==e.issue || existing.head!==e.sha || existing.dev!==revision))
+			throw Error("Saved closure belongs to a different checked result");
+		if (!existing)
+			await completeCard(topic, e.issue, confirmed, resultKey ?? integrated,
+				completion && (()=>completion.beforePatch(e.issue)));
+		await completion?.afterClose(e.issue);
+		const closure = {issue:e.issue,head:e.sha,dev:revision,verifiedAt:new Date().toISOString()};
+		if (completion) {
+			await claimJson(closurePath,closure);
+			const stored = await readJson<typeof closure>(closurePath);
+			if (stored.issue!==e.issue || stored.head!==e.sha || stored.dev!==revision)
+				throw Error("Saved closure belongs to a different checked result");
+		} else {
+			await atomicJson(closurePath,closure);
+		}
+	}
+	if (independentWorkspace(topic)) {
+		const batchCleanup = await cleanDevelopmentCandidate(
+			state,
+			batch,
+			revision,
+			entries.map((e) => ({ issue: e.issue, head: e.sha })),
+		);
+		for (const e of entries) {
+			const cleanup = await cleanDevelopmentTask({
+				state,
+				issue: e.issue,
+				head: e.sha,
+				dev: revision,
+				store,
+				tree: e.project.tree,
+				branch: e.branch,
+			});
+			const identity = "cleaner-complete:" + revision;
+			recordProgress(
+				state,
+				e.issue,
+				identity,
+				cleanup.summary ?? "Cleanup completed; see the detailed report.",
+				{
+					purpose: "cleanup",
+					markdown: cleanup.markdown! + "\n" + batchCleanup.markdown,
+				},
+			);
+			await confirmedProgress(state, topic, e.issue, identity);
+		}
+	} else {
+		for (const e of entries) {
+			if (await realpath(e.project.tree).catch(() => undefined)) {
+				if (
+					(await git(e.project.tree, "status", "--porcelain")) ||
+					(await git(e.project.tree, "rev-parse", "HEAD")) !== e.sha
+				)
+					throw Error("Task worktree changed after handoff");
+				await git(store, "worktree", "remove", e.project.tree);
+			}
+			if (await git(store, "branch", "--list", e.branch))
+				await git(store, "update-ref", "-d", "refs/heads/" + e.branch, e.sha);
+		}
+		if (await realpath(candidateTree).catch(() => undefined))
+			await git(store, "worktree", "remove", candidateTree);
+	}
+}
+
 export async function integrateReady(
 	runtime: TopicRuntime,
 	signal: AbortSignal,
@@ -3261,134 +3423,8 @@ export async function integrateReady(
 			const intent = await readJson<{ nativeVerdicts: NativeVerdictProof[] }>(join(dir, "publication-intent.json"));
 			await recheckVerdicts(state, intent.nativeVerdicts);
 		}
-		for (const e of entries) {
-			const summary =
-				"Integrated " +
-				e.sha.slice(0, 12) +
-				" into " + targetBranch + " at " +
-				candidate!.sha.slice(0, 12) +
-				". The full configured test suite passed.";
-			await atomicJson(join(directory(state, e.issue), "result.json"), {
-				issue: e.issue,
-				head: e.sha,
-				dev: candidate!.sha,
-				batch: batch.id,
-				summary,
-			});
-		}
-		for (const e of entries) {
-			let confirmed = (
-				await readJson<{ summary: string }>(
-					join(directory(state, e.issue), "result.json"),
-				)
-			).summary;
-			if (publication?.awaitDeployment) {
-				recordProgress(
-					state,
-					e.issue,
-					"await-site:" + candidate!.sha,
-					"Integrator published tested candidate `" +
-						candidate!.sha +
-						"` to " + targetBranch + ". Deployment acceptance is pending before closure.",
-				);
-				while (
-					!(await deploymentVerified(
-						state,
-						topic.repoId,
-						candidate!.sha,
-						e.issue,
-					))
-				) {
-					signal.throwIfAborted();
-					await delay(2000, undefined, { signal });
-				}
-				confirmed +=
-					" The development host verified this deployed revision against the configured site acceptance checks.";
-				await atomicJson(join(directory(state, e.issue), "result.json"), {
-					issue: e.issue,
-					head: e.sha,
-					dev: candidate!.sha,
-					batch: batch.id,
-					summary: confirmed,
-				});
-			}
-			const resultKey = publication?.awaitDeployment
-				? await verifiedDeploymentIdentity(
-						state,
-						topic.repoId,
-						candidate!.sha,
-						e.issue,
-					)
-				: undefined;
-			if (publication?.awaitDeployment && !resultKey)
-				throw Error("Deployed result identity requires reconciliation");
-			const integrated = "integrated:" + candidate!.sha;
-			recordProgress(state, e.issue, integrated, confirmed, {
-				purpose: "integration",
-				markdown:
-					"# Integration result\n\n" +
-					confirmed +
-					"\n\nFeature head: `" +
-					e.sha +
-					"`\n\nIntegrated revision: `" +
-					candidate!.sha +
-					"`",
-			});
-			await confirmedProgress(state, topic, e.issue, integrated);
-			await completeCard(topic, e.issue, confirmed, resultKey ?? integrated);
-			await atomicJson(join(directory(state, e.issue), "closed.json"), {
-				issue: e.issue,
-				head: e.sha,
-				dev: candidate!.sha,
-				verifiedAt: new Date().toISOString(),
-			});
-		}
-		if (independentWorkspace(topic)) {
-			const batchCleanup = await cleanDevelopmentCandidate(
-				state,
-				batch.id,
-				candidate!.sha,
-				entries.map((e) => ({ issue: e.issue, head: e.sha })),
-			);
-			for (const e of entries) {
-				const cleanup = await cleanDevelopmentTask({
-					state,
-					issue: e.issue,
-					head: e.sha,
-					dev: candidate!.sha,
-					store,
-					tree: e.project.tree,
-					branch: e.branch,
-				});
-				const identity = "cleaner-complete:" + candidate!.sha;
-				recordProgress(
-					state,
-					e.issue,
-					identity,
-					cleanup.summary ?? "Cleanup completed; see the detailed report.",
-					{
-						purpose: "cleanup",
-						markdown: cleanup.markdown! + "\n" + batchCleanup.markdown,
-					},
-				);
-				await confirmedProgress(state, topic, e.issue, identity);
-			}
-		} else {
-			for (const e of entries) {
-				if (await realpath(e.project.tree).catch(() => undefined)) {
-					if (
-						(await git(e.project.tree, "status", "--porcelain")) ||
-						(await git(e.project.tree, "rev-parse", "HEAD")) !== e.sha
-					)
-						throw Error("Task worktree changed after handoff");
-					await git(store, "worktree", "remove", e.project.tree);
-				}
-				if (await git(store, "branch", "--list", e.branch))
-					await git(store, "update-ref", "-d", "refs/heads/" + e.branch, e.sha);
-			}
-			if (await realpath(candidateTree).catch(() => undefined))
-				await git(store, "worktree", "remove", candidateTree);
-		}
+		await completeTestedIntegration(state, topic, batch.id, entries, candidate!.sha,
+			Boolean(publication?.awaitDeployment), signal);
 		queue.finish(batch.id, "integrated");
 		journal.wakeDependencies();
 	} catch (err) {

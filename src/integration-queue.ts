@@ -200,6 +200,10 @@ export class IntegrationQueue {
 		if (!operator.trim() || !reason.trim())
 			throw new Error("Integration retry requires an operator and reason");
 		this.write(() => {
+			if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='resolutions'").get() &&
+				this.db.prepare(`SELECT 1 FROM resolutions WHERE session_state='verified-published-closure'
+					AND substr(decision,1,36)=?`).get(id))
+				throw Error("Published-only completion requires its original stopped-owner decision");
 			const previous = this.db
 				.prepare("SELECT state FROM integration_batches WHERE id=?")
 				.get(id);

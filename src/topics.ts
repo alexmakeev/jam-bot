@@ -92,6 +92,8 @@ export async function openTopic(
 		if (topic.repoId===1448506403 && topic.repository==="alexmakeev/vsemu-ru") {
 			const {preflightVsemuDraftStart}=await import("./vsemu-draft-successor.js");
 			await preflightVsemuDraftStart(topic,state,journal);
+			const {requireSettledPublishedClosure}=await import("./vsemu-published-closure.js");
+			requireSettledPublishedClosure(journal);
 		}
 		journal.start(topic);
 		return route;

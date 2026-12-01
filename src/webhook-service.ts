@@ -602,7 +602,7 @@ async function main() {
 		await serveBootstrap(state);
 		return;
 	}
-	if (cmd === "recover-vsemu-seed" || cmd === "recover-vsemu-draft") {
+	if (cmd === "recover-vsemu-seed" || cmd === "recover-vsemu-draft" || cmd === "recover-vsemu-published") {
 		await requireOwnerLock(join(state,"owner.lock"));
 		if (!action || id) throw Error("Expected one protected Vsemu recovery control");
 		const shared=configuredSharedConsumer();
@@ -631,6 +631,9 @@ async function main() {
 				const input=vsemuSeedRecovery.parse(privateControl<unknown>(action));
 				console.log(JSON.stringify(await recoverVsemuSeed(input,{state:route.state,
 					exchange:required("JAM_PROFILE_EXCHANGE"),bundle:join(dirname(action),"seed.bundle")},topic,journal)));
+			} else if (cmd === "recover-vsemu-published") {
+				const {applyPublishedClosure}=await import("./vsemu-published-closure.js");
+				console.log(JSON.stringify(await applyPublishedClosure(topic,route.state,journal,action)));
 			} else {
 				const {recoverVsemuDraft,vsemuDraftControl}=await import("./vsemu-draft-successor.js");
 				const input=vsemuDraftControl.parse(privateControl<unknown>(action));
